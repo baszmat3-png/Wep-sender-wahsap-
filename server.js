@@ -104,20 +104,28 @@ function fireWebhook(o, payload) {
   const w = o.webhook; if (!w?.url || !can(o, 'webhook')) return;
   fetch(w.url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': w.secret || '' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(8000) }).catch(() => {});
 }
+const seenMsg = new Set();
+// توحيد النص للمقارنة الدقيقة: أرقام عربية/فارسية → إنجليزية، حذف التشكيل والتطويل، توحيد الألف والياء والتاء المربوطة، حذف علامات الترقيم الطرفية
+const normText = t => String(t || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+  .replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase()
+  .replace(/^[\s.,،!؟?:;"'*_~\-]+|[\s.,،!؟?:;"'*_~\-]+$/g, '').replace(/\s+/g, ' ');
 async function onIncoming(rec, sock, m) {
   const jid = m.key?.remoteJid; if (!jid || m.key.fromMe || !m.message || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@broadcast')) return;
-  const text = m.message.conversation || m.message.extendedTextMessage?.text || m.message.imageMessage?.caption || m.message.videoMessage?.caption || '';
+  let mm = m.message; for (let i = 0; i < 3; i++) { const inner = mm.ephemeralMessage?.message || mm.viewOnceMessage?.message || mm.viewOnceMessageV2?.message || mm.documentWithCaptionMessage?.message; if (!inner) break; mm = inner; }
+  const text = mm.conversation || mm.extendedTextMessage?.text || mm.imageMessage?.caption || mm.videoMessage?.caption || mm.documentMessage?.caption || mm.buttonsResponseMessage?.selectedDisplayText || mm.templateButtonReplyMessage?.selectedDisplayText || mm.listResponseMessage?.title || '';
   const o = db.users.find(u => u.id === rec.uid); if (!o) return;
   const phone = digits((m.key.remoteJidAlt || jid).split('@')[0].split(':')[0]);
   fireWebhook(o, { event: 'message', session: rec.id, from: phone, name: m.pushName || '', text, at: new Date().toISOString() });
   if (!text.trim()) return;
-  const now = Date.now(); if (now - (lastReply[jid] || 0) < 3000) return; lastReply[jid] = now;
+  const now = Date.now(); if (m.key.id && seenMsg.has(m.key.id)) return; if (m.key.id) { seenMsg.add(m.key.id); if (seenMsg.size > 5000) seenMsg.clear(); }
   let reply = null;
-  const low = text.trim().toLowerCase();
-  for (const r of can(o, 'auto') ? db.autoreplies : []) {
-    if (r.uid !== o.id || !r.active || (r.sid && r.sid !== rec.id)) continue;
-    if (r.keywords.some(k => r.match === 'exact' ? low === k.toLowerCase() : low.includes(k.toLowerCase()))) { reply = r.reply.replace(/\{name\}/g, m.pushName || ''); break; }
-  }
+  const low = normText(text);
+  const rules = (can(o, 'auto') ? db.autoreplies : []).filter(r => r.uid === o.id && r.active && (!r.sid || r.sid === rec.id));
+  const hit = r => r.keywords.some(k => { const n = normText(k); return n && (r.match === 'exact' ? low === n : low.includes(n)); });
+  const rule = rules.find(r => r.match === 'exact' && hit(r)) || rules.find(r => r.match !== 'exact' && hit(r));   // التطابق التام له الأولوية
+  if (rule) reply = rule.reply.replace(/\{name\}/g, m.pushName || '');
+  if (!reply && now - (lastReply[jid] || 0) < 3000) return;   // تهدئة الذكاء الاصطناعي فقط، أما الأوامر فتُنفَّذ دائماً
+  lastReply[jid] = now;
   if (!reply && o.bot?.enabled && o.ai?.key && can(o, 'ai') && (!o.bot.sid || o.bot.sid === rec.id)) {
     const h = (convo[jid] ||= []); h.push({ role: 'user', content: text }); if (h.length > 8) h.splice(0, h.length - 8);
     try { reply = await aiChat(o.ai, [{ role: 'system', content: o.bot.prompt || 'أنت مساعد خدمة عملاء ودود. أجب باختصار وبنفس لغة العميل.' }, ...h]); h.push({ role: 'assistant', content: reply }); }
@@ -136,7 +144,11 @@ async function startWA(sid) {
     const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = await baileys();
     const { state, saveCreds } = pool ? await pgAuthState(sid) : await useMultiFileAuthState(dir);
     let version; try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
-    const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, logger: pino({ level: 'silent' }), browser: ['WP Sender', 'Chrome', '1.0'], syncFullHistory: false });
+    s.sent = s.sent || new Map(); s.jids = s.jids || new Map();
+    const retryMap = new Map(); const msgRetryCounterCache = { get: k => retryMap.get(k), set: (k, v) => { retryMap.set(k, v); if (retryMap.size > 5000) retryMap.delete(retryMap.keys().next().value); }, del: k => retryMap.delete(k), flushAll: () => retryMap.clear() };
+    const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, logger: pino({ level: 'silent' }), browser: ['WP Sender', 'Chrome', '1.0'], syncFullHistory: false,
+      markOnlineOnConnect: false, generateHighQualityLinkPreview: false, keepAliveIntervalMs: 25000, defaultQueryTimeoutMs: 60000, retryRequestDelayMs: 250, maxMsgRetryCount: 5, msgRetryCounterCache,
+      getMessage: async key => s.sent.get(key.id) || undefined });   // يتيح إعادة إرسال الرسالة تلقائياً عند فشل فك التشفير عند المستلم ("في انتظار هذه الرسالة")
     s.sock = sock; s.status = 'connecting';
     sock.ev.on('creds.update', saveCreds);
     s.lid = s.lid || new Map();   // LID -> رقم الهاتف
@@ -188,6 +200,27 @@ function logSend(o, by, rec, to, text, type, ok, err) {
   if (ok) { rec.sent = (rec.sent || 0) + 1; rec.lastAt = log.at; if (subInfo(o).type === 'trial') o.trialSent = (o.trialSent || 0) + 1; } else rec.failed = (rec.failed || 0) + 1;
   save(); return log;
 }
+// إرسال متسلسل لكل جلسة (يمنع تعارض التشفير) + التحقق من الرقم + حفظ الرسالة لإعادة الإرسال
+async function resolveJid(s, to) {
+  const n = norm(to); if (!n) throw new Error('رقم غير صالح');
+  const c = s.jids.get(n); if (c && Date.now() - c.at < (c.jid ? 864e5 : 36e5)) { if (!c.jid) throw new Error('هذا الرقم غير مسجّل في واتساب'); return c.jid; }
+  let jid = n + '@s.whatsapp.net';
+  try { const r = await Promise.race([s.sock.onWhatsApp(n), sleep(8000).then(() => null)]); if (Array.isArray(r)) { if (r[0]?.exists) jid = r[0].jid || jid; else { s.jids.set(n, { jid: '', at: Date.now() }); throw new Error('هذا الرقم غير مسجّل في واتساب'); } } }
+  catch (e) { if (/غير مسجّل/.test(e.message)) throw e; }
+  s.jids.set(n, { jid, at: Date.now() }); if (s.jids.size > 20000) s.jids.delete(s.jids.keys().next().value);
+  return jid;
+}
+function rawSend(s, to, text, type) {
+  const run = async () => {
+    if (!s.sock || s.status !== 'connected') throw fatal('الجلسة غير متصلة');
+    const jid = await resolveJid(s, to);
+    const sent = await s.sock.sendMessage(jid, { text });
+    if (sent?.key?.id) { s.sent.set(sent.key.id, sent.message); if (s.sent.size > 3000) s.sent.delete(s.sent.keys().next().value); }
+    if (type !== 'campaign') await sleep(350);   // فاصل قصير بين رسائل الـ API لسلامة الجلسة
+    return sent;
+  };
+  const p = (s.q || Promise.resolve()).then(run, run); s.q = p.catch(() => {}); return p;
+}
 async function sendWA(o, by, to, text, { type = 'api', sid } = {}) {
   checkAccess(o);
   if (by.parent) {                       // حساب فرعي: حدود شهرية
@@ -197,7 +230,7 @@ async function sendWA(o, by, to, text, { type = 'api', sid } = {}) {
     if (type === 'otp' ? !(L.otp > 0) : !(L.msgs > 0)) throw fatal('هذه الميزة غير مسموحة لهذا الحساب الفرعي');
   }
   const rec = pickSession(o, sid), s = wa[rec.id];
-  let ok = true, err; try { await s.sock.sendMessage(jidOf(to), { text }); } catch (e) { ok = false; err = e.message; }
+  let ok = true, err; try { await rawSend(s, to, text, type); } catch (e) { ok = false; err = e.message; }
   const log = logSend(o, by, rec, to, text, type, ok, err);
   if (ok && by.parent) { const u = usageOf(by); type === 'otp' ? u.otp++ : u.msgs++; }
   if (!ok) throw new Error(err);
