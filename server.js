@@ -23,8 +23,9 @@ const PG_URL = process.env.DATABASE_URL || '';
 let pool = null;
 if (PG_URL) { const { Pool } = require('pg'); pool = new Pool({ connectionString: PG_URL, ssl: /localhost|127\.0\.0\.1/.test(PG_URL) ? false : { rejectUnauthorized: false }, max: 3 }); pool.on('error', e => console.error('pg:', e.message)); }
 const pgLoad = async () => { if (!pool) return; await pool.query('CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v jsonb NOT NULL, at timestamptz DEFAULT now())'); const r = await pool.query("SELECT v FROM kv WHERE k='db'"); if (r.rows[0]) db = { ...db, ...r.rows[0].v }; else if (db.users.length) await pgSave(); };
-let pgBusy = Promise.resolve(); const pgSave = () => pgBusy = pgBusy.then(() => pool.query("INSERT INTO kv(k,v,at) VALUES('db',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [JSON.stringify(db)])).catch(e => console.error('pg save failed:', e.message));
-let t; const flush = () => { clearTimeout(t); try { const tmp = DB_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(db)); fs.renameSync(tmp, DB_FILE); } catch (e) { console.error('save failed:', e.message); } if (pool) return pgSave(); };
+let pgBusy = Promise.resolve(); const pgSave = (j) => pgBusy = pgBusy.then(() => pool.query("INSERT INTO kv(k,v,at) VALUES('db',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j || JSON.stringify(db)])).catch(e => console.error('pg save failed:', e.message));
+let t, lastJ = ''; const flush = () => { clearTimeout(t); let j; try { j = JSON.stringify(db); } catch (e) { console.error('stringify failed:', e.message); return; } if (j === lastJ) return; lastJ = j;
+  try { const tmp = DB_FILE + '.tmp'; fs.writeFileSync(tmp, j); fs.renameSync(tmp, DB_FILE); } catch (e) { console.error('save failed:', e.message); } if (pool) return pgSave(j); };
 /* حفظ جلسات واتساب (QR) داخل PostgreSQL ليبقى الربط بعد كل نشر */
 async function pgAuthState(sid) {
   const { BufferJSON, initAuthCreds, proto } = await baileys();
@@ -41,7 +42,7 @@ async function pgAuthState(sid) {
 }
 const hasAuth = async sid => fs.existsSync(path.join(DIR, 'sessions', sid)) || (!!pool && (await pool.query("SELECT 1 FROM wa_auth WHERE sid=$1 AND k='creds'", [sid]).catch(() => ({ rows: [] }))).rows.length > 0);
 const wipeAuth = async sid => { fs.rmSync(path.join(DIR, 'sessions', sid), { recursive: true, force: true }); if (pool) await pool.query('DELETE FROM wa_auth WHERE sid=$1', [sid]).catch(() => {}); };
-const save = () => { clearTimeout(t); t = setTimeout(flush, 300); };
+const save = () => { clearTimeout(t); t = setTimeout(flush, 800); };
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => { try { await flush(); } catch {} process.exit(0); });   // Render يرسل SIGTERM عند كل نشر: نحفظ فوراً
 const PERSISTENT = DIR !== __dirname || !!pool;
 const id = () => crypto.randomBytes(8).toString('hex');
@@ -58,8 +59,10 @@ const fatal = m => Object.assign(new Error(m), { fatal: true });
 const ownerOf = u => u.parent ? db.users.find(x => x.id === u.parent) : u;
 const todayStr = () => new Date().toISOString().slice(0, 10), monthStr = () => new Date().toISOString().slice(0, 7);
 const planOf = p => p && ({ ...p, sessions: p.sessions || ({ basic: 1, pro: 3, biz: 10 }[p.id] || 1) });
+const dc = {};   // عدّاد الرسائل اليومية المخزّن (بدل مسح السجل بالكامل عند كل طلب)
+const dailyUsed = uid => { const d = todayStr(); let c = dc[uid]; if (!c || c.d !== d) c = dc[uid] = { d, n: db.logs.filter(l => l.uid === uid && l.ok && l.at.startsWith(d)).length }; return c.n; };
 function subInfo(u) {
-  const now = Date.now(), used = db.logs.filter(l => l.uid === u.id && l.ok && l.at.startsWith(todayStr())).length;
+  const now = Date.now(), used = dailyUsed(u.id);
   if (u.banned) return { active: false, type: 'banned', name: 'موقوف', reason: 'الحساب موقوف' };
   if (u.role === 'admin') return { active: true, type: 'admin', name: 'مدير', used, limit: 1e9 };
   if (u.sub && new Date(u.sub.expires) > now) return { active: true, type: 'paid', name: db.plans.find(p => p.id === u.sub.plan)?.name || u.sub.plan, expires: u.sub.expires, used, limit: u.ovr?.daily > 0 ? u.ovr.daily : u.sub.daily, left: Math.ceil((new Date(u.sub.expires) - now) / DAY) };
@@ -197,7 +200,7 @@ const jidOf = n => norm(n) + '@s.whatsapp.net';
 function logSend(o, by, rec, to, text, type, ok, err) {
   const log = { id: id(), uid: o.id, by: by.id, sid: rec.id, sname: rec.name, to: norm(to), text, type, at: new Date().toISOString(), ok, err };
   db.logs.push(log); if (db.logs.length > 20000) db.logs.shift();
-  if (ok) { rec.sent = (rec.sent || 0) + 1; rec.lastAt = log.at; if (subInfo(o).type === 'trial') o.trialSent = (o.trialSent || 0) + 1; } else rec.failed = (rec.failed || 0) + 1;
+  if (ok) { const dcc = dc[o.id]; if (dcc && dcc.d === todayStr()) dcc.n++; rec.sent = (rec.sent || 0) + 1; rec.lastAt = log.at; if (subInfo(o).type === 'trial') o.trialSent = (o.trialSent || 0) + 1; } else rec.failed = (rec.failed || 0) + 1;
   save(); return log;
 }
 // إرسال متسلسل لكل جلسة (يمنع تعارض التشفير) + التحقق من الرقم + حفظ الرسالة لإعادة الإرسال
@@ -264,8 +267,9 @@ setInterval(() => { const lim = Date.now() - LOG_DAYS * DAY; const n = db.logs.l
 
 /* ---------- Express ---------- */
 const app = express();
+try { app.use(require('compression')()); } catch { console.warn('compression غير مثبّتة'); }
 app.use(express.json({ limit: '8mb' }));
-app.get('/healthz', (req, res) => res.json({ ok: true, users: db.users.length, dir: DIR }));
+app.get('/healthz', (req, res) => { res.set({ 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.json({ ok: true, users: db.users.length, dir: DIR, up: Math.round(process.uptime()) }); });
 app.get(['/admin', '/admin/', '/panel', '/dashboard'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
 app.use(express.static(path.join(__dirname, 'public')));
 const wrap = f => (req, res) => Promise.resolve(f(req, res)).catch(e => res.status(400).json({ error: e.message }));
@@ -622,6 +626,10 @@ app.post(A + '/sessions/:sid/stop', auth, adm, wrap(async (req, res) => { const 
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'المسار غير موجود' }));
 app.use((err, req, res, next) => { console.error(err); res.status(err.status || 500).json({ error: err.status === 400 ? 'بيانات غير صالحة' : 'خطأ في الخادم: ' + err.message }); });
+
+/* ---------- منع الخمول على Render: الخادم ينبّه نفسه كل 10 دقائق ---------- */
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '';
+if (SELF_URL) setInterval(() => { fetch(SELF_URL.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(15000) }).catch(() => {}); }, 10 * 60e3).unref?.();
 
 /* ---------- الإقلاع ---------- */
 (async () => {

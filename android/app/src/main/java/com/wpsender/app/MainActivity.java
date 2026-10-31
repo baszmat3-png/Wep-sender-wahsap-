@@ -63,7 +63,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame()) showError();
+                if (req.isForMainFrame()) showLoader();
             }
         });
 
@@ -89,16 +89,20 @@ public class MainActivity extends Activity {
         });
 
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
-        else web.loadUrl(BuildConfig.APP_URL);
+        else showLoader();
     }
 
-    private void showError() {
-        String html = "<html dir='rtl'><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
-            + "<body style='font-family:sans-serif;text-align:center;padding:48px 20px;background:#f5f7fb;color:#0f172a'>"
-            + "<h2>تعذّر الاتصال بالخادم</h2><p>تحقق من اتصال الإنترنت ثم أعد المحاولة.<br>قد يحتاج الخادم نصف دقيقة ليستيقظ.</p>"
-            + "<button style='padding:14px 28px;border:0;border-radius:12px;background:#0f766e;color:#fff;font-size:16px' "
-            + "onclick=\"location.href='" + BuildConfig.APP_URL + "'\">إعادة المحاولة</button></body></html>";
-        web.loadDataWithBaseURL(BuildConfig.APP_URL, html, "text/html", "utf-8", null);
+    /** شاشة "جاري التحميل" الخاصة بنا بدل شاشة Render: تنتظر استيقاظ الخادم ثم تفتح الموقع تلقائياً */
+    private void showLoader() {
+        String u = BuildConfig.APP_URL;
+        String html = "<html dir='rtl'><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + "<style>body{margin:0;font-family:sans-serif;background:#0f766e;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;text-align:center}"
+            + ".s{width:54px;height:54px;border:5px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:r 1s linear infinite;margin-bottom:22px}"
+            + "@keyframes r{to{transform:rotate(360deg)}}h2{margin:0 0 8px}p{margin:0;opacity:.85;padding:0 24px}</style></head><body>"
+            + "<div class='s'></div><h2>WP Sender</h2><p id='m'>جاري التحميل...</p>"
+            + "<script>var n=0;function go(){n++;if(n>4)document.getElementById('m').textContent='الخادم يستيقظ، قد يستغرق حتى دقيقة...';"
+            + "fetch('/healthz',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){if(j&&j.ok)location.replace('" + u + "');else setTimeout(go,2000)}).catch(function(){setTimeout(go,2000)})}go();</script></body></html>";
+        web.loadDataWithBaseURL(u, html, "text/html", "utf-8", null);
     }
 
     @Override
@@ -115,6 +119,22 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         web.saveState(out);
+    }
+
+    private long pausedAt = 0;
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        pausedAt = System.currentTimeMillis();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // بعد غياب طويل قد يكون الخادم نائماً: نمرّ على شاشة التحميل بدل شاشة Render
+        if (pausedAt > 0 && System.currentTimeMillis() - pausedAt > 10 * 60 * 1000) showLoader();
+        pausedAt = 0;
     }
 
     @Override
