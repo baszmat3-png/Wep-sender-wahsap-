@@ -21,7 +21,7 @@ for (const p of db.plans) if (/\$/.test(String(p.price))) p.price = (Math.round(
 /* تخزين دائم اختياري في PostgreSQL (DATABASE_URL) — يحفظ كل البيانات كمستند واحد */
 const PG_URL = process.env.DATABASE_URL || '';
 let pool = null;
-if (PG_URL) { const { Pool } = require('pg'); pool = new Pool({ connectionString: PG_URL, ssl: /localhost|127\.0\.0\.1/.test(PG_URL) ? false : { rejectUnauthorized: false }, max: 3 }); pool.on('error', e => console.error('pg:', e.message)); }
+if (PG_URL) { const { Pool } = require('pg'); pool = new Pool({ connectionString: PG_URL, ssl: /localhost|127\.0\.0\.1/.test(PG_URL) ? false : { rejectUnauthorized: false }, max: 5 }); pool.on('error', e => console.error('pg:', e.message)); }
 const pgLoad = async () => { if (!pool) return; await pool.query('CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v jsonb NOT NULL, at timestamptz DEFAULT now())'); const r = await pool.query("SELECT v FROM kv WHERE k='db'"); if (r.rows[0]) db = { ...db, ...r.rows[0].v }; else if (db.users.length) await pgSave(); };
 let pgBusy = Promise.resolve(); const pgSave = (j) => pgBusy = pgBusy.then(() => pool.query("INSERT INTO kv(k,v,at) VALUES('db',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j || JSON.stringify(db)])).catch(e => console.error('pg save failed:', e.message));
 let t, lastJ = ''; const flush = () => { clearTimeout(t); let j; try { j = JSON.stringify(db); } catch (e) { console.error('stringify failed:', e.message); return; } if (j === lastJ) return; lastJ = j;
@@ -137,19 +137,30 @@ async function onIncoming(rec, sock, m) {
   if (!reply) return;
   try { checkAccess(o); await sock.sendMessage(jid, { text: reply }); logSend(o, o, rec, phone, reply, 'auto', true); } catch (e) { console.error('auto reply:', e.message); }
 }
+/* قفل في PostgreSQL: نسخة واحدة فقط من الخادم تتصل بكل جلسة واتساب.
+   أثناء النشر على Render تعمل النسخة القديمة والجديدة معاً لدقائق؛ اتصالهما بنفس الجلسة يُفسد مفاتيح التشفير ويسبب "في انتظار هذه الرسالة". */
+let lockClient = null;
+const acquireLock = async sid => {
+  if (!pool) return true;
+  try {
+    if (!lockClient) { const c = await pool.connect(); c.on('error', () => { try { c.release(true); } catch {} lockClient = null; for (const k of Object.keys(wa)) wa[k].locked = false; }); lockClient = c; }
+    const r = await lockClient.query('SELECT pg_try_advisory_lock(hashtext($1)) AS ok', ['wa:' + sid]); return !!r.rows[0]?.ok;
+  } catch (e) { console.error('lock:', e.message); lockClient = null; return true; }
+};
 async function startWA(sid) {
   const rec = db.sessions.find(s => s.id === sid); if (!rec) throw new Error('الجلسة غير موجودة');
   const s = wr(sid);
   if (s.sock || s.starting) return;
   s.starting = true; s.stopped = false;
   try {
+    if (!s.locked) { if (!(await acquireLock(sid))) { s.status = 'connecting'; console.log('جلسة', sid, 'مقفلة بنسخة أخرى من الخادم، إعادة المحاولة بعد 5 ث'); setTimeout(() => startWA(sid).catch(() => {}), 5000); return; } s.locked = true; }
     const dir = path.join(DIR, 'sessions', sid);
-    const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = await baileys();
+    const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = await baileys();
     const { state, saveCreds } = pool ? await pgAuthState(sid) : await useMultiFileAuthState(dir);
     let version; try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
     s.sent = s.sent || new Map(); s.jids = s.jids || new Map();
     const retryMap = new Map(); const msgRetryCounterCache = { get: k => retryMap.get(k), set: (k, v) => { retryMap.set(k, v); if (retryMap.size > 5000) retryMap.delete(retryMap.keys().next().value); }, del: k => retryMap.delete(k), flushAll: () => retryMap.clear() };
-    const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, logger: pino({ level: 'silent' }), browser: ['WP Sender', 'Chrome', '1.0'], syncFullHistory: false,
+    const sock = makeWASocket({ ...(version ? { version } : {}), auth: typeof makeCacheableSignalKeyStore === 'function' ? { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) } : state, logger: pino({ level: 'silent' }), browser: ['WP Sender', 'Chrome', '1.0'], syncFullHistory: false,
       markOnlineOnConnect: false, generateHighQualityLinkPreview: false, keepAliveIntervalMs: 25000, defaultQueryTimeoutMs: 60000, retryRequestDelayMs: 250, maxMsgRetryCount: 5, msgRetryCounterCache,
       getMessage: async key => s.sent.get(key.id) || undefined });   // يتيح إعادة إرسال الرسالة تلقائياً عند فشل فك التشفير عند المستلم ("في انتظار هذه الرسالة")
     s.sock = sock; s.status = 'connecting';
@@ -172,6 +183,7 @@ async function startWA(sid) {
         s.sock = null; s.status = 'idle'; s.qr = null;
         if (s.stopped) return;
         if (code === DisconnectReason.loggedOut) { await wipeAuth(sid); s.phone = null; rec.phone = null; save(); notifyDown(rec, 'تم تسجيل الخروج من الجلسة'); }
+        else if (code === DisconnectReason.connectionReplaced) { console.error('الجلسة', sid, 'استُبدل اتصالها من جهاز/نسخة أخرى — انتظار 90 ث قبل إعادة المحاولة'); setTimeout(() => startWA(sid).catch(() => {}), 90000); }   // لا نتصارع مع النسخة الأخرى
         else { if (was) notifyDown(rec, 'انقطع اتصال الجلسة وجارٍ إعادة الاتصال'); setTimeout(() => startWA(sid).catch(() => {}), 3000); }
       }
     });
