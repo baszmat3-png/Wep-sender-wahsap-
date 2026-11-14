@@ -3,7 +3,7 @@ plugins {
 }
 
 // رابط الموقع الذي يفتحه التطبيق (يمكن تغييره عند البناء: gradle assembleDebug -PAPP_URL=https://...)
-def appUrl = project.findProperty('APP_URL') ?: 'https://wep-sender-wahsap-evz6.onrender.com/'
+def appUrl = project.findProperty('APP_URL') ?: 'https://wep-sender-wahsap.onrender.com/'
 
 android {
     namespace 'com.wpsender.app'
@@ -13,8 +13,8 @@ android {
         applicationId 'com.wpsender.app'
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName '1.1'
+        versionCode 3
+        versionName '1.2'
         buildConfigField 'String', 'APP_URL', "\"${appUrl}\""
     }
     buildFeatures { buildConfig true }

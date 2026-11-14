@@ -6,7 +6,7 @@ on:
       app_url:
         description: "رابط الموقع الذي يفتحه التطبيق"
         required: false
-        default: "https://wep-sender-wahsap-evz6.onrender.com/"
+        default: "https://wep-sender-wahsap.onrender.com/"
   push:
     paths:
       - "android/**"
@@ -35,7 +35,7 @@ jobs:
           gradle-version: "8.9"
       - name: Build debug APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon -PAPP_URL="${{ github.event.inputs.app_url || 'https://wep-sender-wahsap-evz6.onrender.com/' }}"
+        run: gradle assembleDebug --no-daemon -PAPP_URL="${{ github.event.inputs.app_url || 'https://wep-sender-wahsap.onrender.com/' }}"
       - name: Rename APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk WP-Sender.apk
       - uses: actions/upload-artifact@v4
