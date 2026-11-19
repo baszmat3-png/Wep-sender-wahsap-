@@ -27,7 +27,7 @@ async function go(v){side.classList.remove('open');document.querySelectorAll('#s
 
 /* ---- نظرة عامة ---- */
 V.ov=async()=>{const o=await api('/admin/overview');const S=[['users','المشتركون',o.users],['check','اشتراكات فعّالة',o.paid],['bolt','في التجربة',o.trial],['lock','منتهية',o.expired],['send','رسائل اليوم',o.msgsToday],['chart','إجمالي الرسائل',o.msgsTotal],['bell','طلبات معلقة',o.pending],['qr','جلسات متصلة',o.online+' / '+o.sessions]];
- main.innerHTML=(o.persistent?'':`<div class="ban x"><span>⚠️ التخزين غير دائم: الحسابات وجلسات واتساب ستضيع عند كل إعادة نشر. أضف Disk في Render (Mount Path: /data) واضبط DATA_DIR=/data.</span></div>`)+`<div class="grid g4">${S.map(s=>`<div class="card stat"><div class="ic">${ic(s[0])}</div><div><b>${s[2]}</b><span>${s[1]}</span></div></div>`).join('')}</div>`};
+ main.innerHTML=(o.persistent?'':`<div class="ban x"><span>⚠️ التخزين غير دائم: الحسابات وجلسات واتساب ستضيع عند كل إعادة نشر. أضف Disk في Render (Mount Path: /data) واضبط DATA_DIR=/data.</span></div>`)+`<div class="card"><h3>💾 النسخ الاحتياطي</h3><p class="hint" style="margin-top:0">حمّل نسخة من كل الحسابات والجلسات والباقات. تفيد عند الانتقال لحساب Render جديد أو قبل أي تحديث كبير. الاستعادة تستبدل البيانات الحالية.</p><button class="btn" onclick="bkDown()">⬇️ تنزيل نسخة احتياطية</button> <button class="btn o" onclick="bkUp.click()">⬆️ استعادة من ملف</button><input type="file" id="bkUp" accept=".json" hidden onchange="bkRestore(this)"></div>`+`<div class="grid g4">${S.map(s=>`<div class="card stat"><div class="ic">${ic(s[0])}</div><div><b>${s[2]}</b><span>${s[1]}</span></div></div>`).join('')}</div>`};
 
 /* ---- المشتركون ---- */
 V.us=async()=>{USERS=await api('/admin/users');draw()};
@@ -64,6 +64,8 @@ window.manage=id=>{const u=USERS.find(x=>x.id==id),ov=u.ovr||{},up=u.userPerms||
 V.rq=async()=>{const l=await api('/admin/requests'),pn=id=>String(id).startsWith('wallet:')?'شحن محفظة '+iqd(String(id).slice(7)):(PLANS.find(p=>p.id==id)?.name||id);
  main.innerHTML=`<div class="card tw"><table><tr><th>المستخدم</th><th>الطلب</th><th>ملاحظة</th><th>التاريخ</th><th>الحالة</th><th></th></tr>${l.map(r=>row([`${esc(r.name)}<br><small>${esc(r.email)}</small>`,esc(pn(r.planId)),esc(r.note),fmt(r.at),`<span class="badge ${{pending:'y',done:'',rejected:'x'}[r.status]}">${{pending:'معلق',done:'منفّذ',rejected:'مرفوض'}[r.status]}</span>`,r.status=='pending'?`<button class="btn s" onclick="rqOk('${r.uid}','${esc(r.planId)}')">تفعيل</button> <button class="btn g s" onclick="rqNo('${r.id}')">رفض</button>`:''])).join('')||'<tr><td colspan="6">لا توجد طلبات</td></tr>'}</table></div>`};
 window.rqOk=A(async(uid,pid)=>{await api(`/admin/users/${uid}/activate`,'POST',{planId:pid});toast('تم التنفيذ ✓');V.rq()});
+window.bkDown=A(async()=>{const r=await fetch('/api/admin/backup',{headers:{Authorization:'Bearer '+localStorage.t}});if(!r.ok)throw new Error('تعذّر تنزيل النسخة');const b=await r.blob(),l=document.createElement('a');l.href=URL.createObjectURL(b);l.download='wpsender-backup.json';l.click();toast('تم التنزيل ✓')});
+window.bkRestore=A(async el=>{const f=el.files[0];if(!f)return;if(!confirm('سيتم استبدال كل البيانات الحالية بمحتوى الملف. متابعة؟'))return;const d=JSON.parse(await f.text());const r=await api('/admin/restore','POST',{confirm:'RESTORE',data:d});toast('تمت الاستعادة ✓ ('+r.users+' حساب)');setTimeout(()=>location.reload(),1200)});
 window.rqNo=A(async id=>{await api(`/admin/requests/${id}/reject`,'POST',{});V.rq()});
 
 /* ---- الباقات والصلاحيات ---- */

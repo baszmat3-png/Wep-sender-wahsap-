@@ -8,7 +8,7 @@ let DIR = process.env.DATA_DIR || __dirname;           // على Render اربط
 try { fs.mkdirSync(DIR, { recursive: true }); fs.accessSync(DIR, fs.constants.W_OK); }
 catch (e) { console.error('DATA_DIR غير قابل للكتابة (' + DIR + ') — سيتم استخدام مجلد المشروع. أضف Disk على Render:', e.message); DIR = __dirname; }
 const DB_FILE = path.join(DIR, 'data.json');
-const SECRET = process.env.JWT_SECRET || 'change-me-in-render-env';
+let SECRET = process.env.JWT_SECRET || 'change-me-in-render-env';   // يُستبدل عند الإقلاع بسرّ ثابت محفوظ في القاعدة إن لم يُضبط JWT_SECRET
 const TRIAL_DAYS = +process.env.TRIAL_DAYS || 2, TRIAL_MSGS = +process.env.TRIAL_MSGS || 30;
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').toLowerCase(), SUPPORT_WA = process.env.SUPPORT_WA || '';
 const DAY = 864e5, LOG_DAYS = 3;
@@ -280,8 +280,8 @@ setInterval(() => { const lim = Date.now() - LOG_DAYS * DAY; const n = db.logs.l
 /* ---------- Express ---------- */
 const app = express();
 try { app.use(require('compression')()); } catch { console.warn('compression غير مثبّتة'); }
-app.use(express.json({ limit: '8mb' }));
-app.get('/healthz', (req, res) => { res.set({ 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.json({ ok: true, users: db.users.length, dir: DIR, up: Math.round(process.uptime()) }); });
+app.use(express.json({ limit: '30mb' }));
+app.get('/healthz', (req, res) => { res.set({ 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.json({ ok: true, users: db.users.length, sessions: db.sessions.length, connected: db.sessions.filter(x => wa[x.id]?.status === 'connected').length, store: pool ? 'postgres' : (DIR !== __dirname ? 'disk' : 'ephemeral'), up: Math.round(process.uptime()) }); });
 app.get(['/admin', '/admin/', '/panel', '/dashboard'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
 app.use(express.static(path.join(__dirname, 'public')));
 const wrap = f => (req, res) => Promise.resolve(f(req, res)).catch(e => res.status(400).json({ error: e.message }));
@@ -588,6 +588,11 @@ const adm = (req, res, next) => req.user.role === 'admin' ? next() : res.status(
 const A = '/api/admin', connected = () => Object.values(wa).filter(s => s.status === 'connected').length;
 const userWa = uid => db.sessions.some(s => s.uid === uid && wa[s.id]?.status === 'connected') ? 'connected' : 'idle';
 const mains = () => db.users.filter(u => !u.parent);
+app.get(A + '/backup', auth, adm, (req, res) => { res.set({ 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="wpsender-backup-${todayStr()}.json"` }); res.send(JSON.stringify(db)); });
+app.post(A + '/restore', auth, adm, wrap(async (req, res) => {   // استعادة نسخة احتياطية (مثلاً عند الانتقال إلى حساب Render جديد)
+  const d = req.body?.data; if (req.body?.confirm !== 'RESTORE' || !d || !Array.isArray(d.users) || !Array.isArray(d.sessions)) throw new Error('ملف النسخة الاحتياطية غير صالح');
+  const keep = db.jwtSecret; db = { ...db, ...d }; if (keep && !db.jwtSecret) db.jwtSecret = keep; await flush(); res.json({ ok: true, users: db.users.length });
+}));
 app.get(A + '/overview', auth, adm, (req, res) => { const t = todayStr(); res.json({ users: mains().length, paid: mains().filter(u => subInfo(u).type === 'paid').length, trial: mains().filter(u => subInfo(u).type === 'trial').length, expired: mains().filter(u => subInfo(u).type === 'expired').length, msgsToday: db.logs.filter(l => l.ok && l.at.startsWith(t)).length, msgsTotal: db.sessions.reduce((a, s) => a + (s.sent || 0) + (s.failed || 0), 0), pending: db.requests.filter(r => r.status === 'pending').length, online: connected(), persistent: PERSISTENT, sessions: db.sessions.length }); });
 app.get(A + '/users', auth, adm, (req, res) => res.json(mains().map(u => ({ ...pub(u), banned: !!u.banned, at: u.at, wa: userWa(u.id), total: db.sessions.filter(s => s.uid === u.id).reduce((a, s) => a + (s.sent || 0) + (s.failed || 0), 0), userPerms: u.perms || {}, ovr: u.ovr || {}, nSessions: db.sessions.filter(s => s.uid === u.id).length, nContacts: db.contacts.filter(c => c.uid === u.id).length, nSubs: db.users.filter(x => x.parent === u.id).length, plan: u.sub?.plan || null })).reverse()));
 app.get(A + '/feats', auth, adm, (req, res) => res.json(FEATS));
@@ -654,6 +659,9 @@ app.post(A + '/sessions/:sid/stop', auth, adm, wrap(async (req, res) => { const 
 app.use('/api', (req, res) => res.status(404).json({ error: 'المسار غير موجود' }));
 app.use((err, req, res, next) => { console.error(err); res.status(err.status || 500).json({ error: err.status === 400 ? 'بيانات غير صالحة' : 'خطأ في الخادم: ' + err.message }); });
 
+/* نسخة احتياطية دورية داخل PostgreSQL كل 6 ساعات (آخر نسختين) */
+if (pool) setInterval(async () => { try { const j = JSON.stringify(db); await pool.query("INSERT INTO kv(k,v,at) SELECT 'db_bak2', v, at FROM kv WHERE k='db_bak1' ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=EXCLUDED.at"); await pool.query("INSERT INTO kv(k,v,at) VALUES('db_bak1',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j]); } catch (e) { console.error('backup:', e.message); } }, 6 * 3600e3).unref?.();
+
 /* ---------- منع الخمول على Render: الخادم ينبّه نفسه كل 10 دقائق ---------- */
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '';
 if (SELF_URL) setInterval(() => { fetch(SELF_URL.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(15000) }).catch(() => {}); }, 10 * 60e3).unref?.();
@@ -661,6 +669,7 @@ if (SELF_URL) setInterval(() => { fetch(SELF_URL.replace(/\/$/, '') + '/healthz'
 /* ---------- الإقلاع ---------- */
 (async () => {
 if (pool) { try { await pgLoad(); console.log('PostgreSQL ready, users:', db.users.length); } catch (e) { console.error('PostgreSQL load failed — التخزين في القاعدة معطّل لحماية البيانات:', e.message); pool = null; } }
+if (!process.env.JWT_SECRET) { if (!db.jwtSecret) { db.jwtSecret = crypto.randomBytes(32).toString('hex'); save(); } SECRET = db.jwtSecret; }   // تسجيل الدخول يبقى ثابتاً بعد كل إعادة تشغيل
 for (const u of db.users) {   // ترحيل: جلسة قديمة بلا سجل
   if (!u.parent && !db.sessions.some(s => s.uid === u.id) && fs.existsSync(path.join(DIR, 'sessions', u.id))) db.sessions.push({ id: u.id, uid: u.id, name: 'الجلسة الرئيسية', isDefault: true, at: u.at, sent: 0, failed: 0 });
 }
