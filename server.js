@@ -280,6 +280,7 @@ setInterval(() => { const lim = Date.now() - LOG_DAYS * DAY; const n = db.logs.l
 /* ---------- Express ---------- */
 const app = express();
 try { app.use(require('compression')()); } catch { console.warn('compression غير مثبّتة'); }
+app.use((req, res, next) => { res.set('Access-Control-Expose-Headers', 'X-Token'); next(); });
 app.use(express.json({ limit: '30mb' }));
 app.get('/healthz', (req, res) => { res.set({ 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.json({ ok: true, users: db.users.length, sessions: db.sessions.length, connected: db.sessions.filter(x => wa[x.id]?.status === 'connected').length, store: pool ? 'postgres' : (DIR !== __dirname ? 'disk' : 'ephemeral'), up: Math.round(process.uptime()) }); });
 app.get(['/admin', '/admin/', '/panel', '/dashboard'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
@@ -292,7 +293,7 @@ const auth = (req, res, next) => {
   };
   const key = req.headers['x-api-key'];
   if (key) { if (ok(db.users.find(u => u.apiKey === key))) return chk(); return res.status(401).json({ error: 'مفتاح API غير صالح' }); }
-  try { const p = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), SECRET); if (!ok(db.users.find(u => u.id === p.id))) throw 0; return chk(); }
+  try { const p = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), SECRET); if (!ok(db.users.find(u => u.id === p.id))) throw 0; if (p.exp - Date.now() / 1000 < 330 * 86400) res.set('X-Token', tok(req.user)); return chk(); }
   catch { return res.status(401).json({ error: 'غير مصرح' }); }
   function chk() {
     if ((req.owner.banned && req.owner.role !== 'admin' && req.path !== '/api/me') || req.user.disabled) return res.status(403).json({ error: req.user.disabled ? 'الحساب الفرعي موقوف' : 'الحساب موقوف' });
@@ -302,7 +303,7 @@ const auth = (req, res, next) => {
 const mainOnly = (req, res, next) => req.user.parent ? res.status(403).json({ error: 'غير متاح للحسابات الفرعية' }) : next();
 const apiGate = (req, res, next) => (!req.headers['x-api-key'] || can(req.owner, 'api')) ? next() : res.status(403).json({ error: 'الربط البرمجي (API) غير متاح في باقتك' });
 const pub = u => { const o = ownerOf(u) || u; return { id: u.id, name: u.name, email: u.email, phone: u.phone || '', role: u.role, isSub: !!u.parent, apiKey: u.apiKey, wallet: u.parent ? 0 : Math.round(u.wallet || 0), sub: subInfo(o), perms: permsOf(o), limits: u.limits || null }; };
-const tok = u => jwt.sign({ id: u.id }, SECRET, { expiresIn: '30d' });
+const tok = u => jwt.sign({ id: u.id }, SECRET, { expiresIn: '360d' });
 
 app.post('/api/auth/register', wrap(async (req, res) => {
   const { name, email, password } = req.body, phone = norm(req.body.phone);
