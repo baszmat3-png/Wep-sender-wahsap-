@@ -353,7 +353,7 @@ const BAN = { delayMin: 4, delayMax: 9, batch: 20, batchPause: 60 };
 const badUrl = u => { try { const x = new URL(u); if (!/^https?:$/.test(x.protocol)) return true; const h = x.hostname; return h === 'localhost' || /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(h) || h.endsWith('.local') || h === '[::1]'; } catch { return true; } };
 app.get('/api/settings', auth, (req, res) => {
   const u = req.user, o = req.owner;
-  res.json({ name: u.name, email: u.email, phone: u.phone || '', notifyPhone: o.notifyPhone || '', ai: { provider: 'openrouter', model: o.ai?.model || '', strength: o.ai?.strength ?? 50, hasKey: !!o.ai?.key, keyMask: mask(o.ai?.key) }, ban: { ...BAN, ...(o.ban || {}) }, webhook: o.webhook || { url: '', secret: '' }, bot: { enabled: false, prompt: '', sid: '', ...(o.bot || {}) } });
+  res.json({ name: u.name, email: u.email, phone: u.phone || '', notifyPhone: o.notifyPhone || '', ai: { provider: 'openrouter', model: o.ai?.model || '', strength: o.ai?.strength ?? 50, hasKey: !!o.ai?.key, keyMask: mask(o.ai?.key) }, ban: { ...BAN, ...(o.ban || {}) }, webhook: o.webhook || { url: '', secret: '' }, meta: { phoneId: o.meta?.phoneId || '', template: o.meta?.template || '', lang: o.meta?.lang || 'ar', hasToken: !!o.meta?.token, tokenMask: mask(o.meta?.token) }, bot: { enabled: false, prompt: '', sid: '', ...(o.bot || {}) } });
 });
 app.post('/api/settings', auth, wrap(async (req, res) => {
   const b = req.body, u = req.user, o = req.owner, main = !u.parent;
@@ -364,6 +364,7 @@ app.post('/api/settings', auth, wrap(async (req, res) => {
     if (b.ai) { o.ai ||= {}; if (typeof b.ai.model === 'string') o.ai.model = b.ai.model.trim(); if (b.ai.strength != null) o.ai.strength = Math.min(100, Math.max(0, +b.ai.strength || 0)); if (b.ai.key && !String(b.ai.key).startsWith('••••')) o.ai.key = String(b.ai.key).trim(); }
     if (b.ban) { const x = b.ban; o.ban = { delayMin: Math.max(1, +x.delayMin || BAN.delayMin), delayMax: Math.max(+x.delayMin || 1, +x.delayMax || BAN.delayMax), batch: Math.max(0, +x.batch || 0), batchPause: Math.max(0, +x.batchPause || 0) }; }
     if (b.webhook) { if (!can(o, 'webhook')) throw new Error('Webhook غير متاح في باقتك'); const w = b.webhook; if (w.url && badUrl(w.url)) throw new Error('رابط Webhook غير صالح (يجب أن يكون http/https عاماً)'); o.webhook = { url: (w.url || '').trim(), secret: (w.secret || '').slice(0, 100) }; }
+    if (b.meta) { const x = b.meta; o.meta ||= {}; if (typeof x.phoneId === 'string') o.meta.phoneId = x.phoneId.replace(/\D/g, '').slice(0, 30); if (typeof x.template === 'string') o.meta.template = x.template.trim().slice(0, 100); if (typeof x.lang === 'string') o.meta.lang = x.lang.trim().slice(0, 10) || 'ar'; if (x.token && !String(x.token).startsWith('••••')) o.meta.token = String(x.token).trim().slice(0, 600); if (x.clear) delete o.meta; }
     if (b.bot && can(o, 'ai')) o.bot = { enabled: !!b.bot.enabled, prompt: String(b.bot.prompt || '').slice(0, 2000), sid: b.bot.sid || '' };
   }
   save(); res.json({ ok: true });
@@ -397,6 +398,15 @@ app.post(['/api/send', '/api/messages/send'], auth, apiGate, wrap(async (req, re
   const to = req.body.to || req.body.phone || req.body.number, message = req.body.message || req.body.text; if (!to || !message) throw new Error('to (أو phone) و message مطلوبان');
   const l = await sendWA(req.owner, req.user, to, message, { sid: req.body.session }); res.json({ success: true, id: l.id });
 }));
+async function sendMetaOtp(m, to, code) {
+  const r = await fetch(`https://graph.facebook.com/v21.0/${m.phoneId}/messages`, { method: 'POST', headers: { Authorization: 'Bearer ' + m.token, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(20000),
+    body: JSON.stringify({ messaging_product: 'whatsapp', to: norm(to), type: 'template', template: { name: m.template, language: { code: m.lang || 'ar' }, components: [
+      { type: 'body', parameters: [{ type: 'text', text: code }] },
+      { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: code }] }] } }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('Meta: ' + (j.error?.message || r.status));
+  return j;
+}
 app.post('/api/otp/send', auth, need('otp'), apiGate, wrap(async (req, res) => {
   const to = req.body.to || req.body.phone, { message } = req.body; if (!to) throw new Error('to مطلوب');
   const code = String(crypto.randomInt(100000, 999999));
@@ -406,7 +416,12 @@ app.post('/api/otp/send', auth, need('otp'), apiGate, wrap(async (req, res) => {
   const tpl = message || picked?.body || (mine.find(t => t.isDefault)?.body) || 'رمز التحقق الخاص بك: {OTP} هذا الرمز سينتهي خلال 5 دقائق.';
   if (!tpl.includes('{OTP}')) throw new Error('يجب أن تتضمن الرسالة {OTP}');
   otps[req.owner.id + ':' + norm(to)] = { code, exp: Date.now() + 5 * 60e3 };
-  await sendWA(req.owner, req.user, to, tpl.replace(/\{OTP\}/g, code), { type: 'otp', sid: req.body.session }); res.json({ success: true, expires_in: 300 });
+  const text = tpl.replace(/\{OTP\}/g, code), mt = req.owner.meta;
+  if (mt?.phoneId && mt?.token && mt?.template && req.body.channel !== 'whatsapp') {   // قالب مصادقة رسمي من Meta (فيه زر "نسخ الرمز")
+    try { await sendMetaOtp(mt, to, code); logSend(req.owner, req.user, { id: 'meta', name: 'Meta Cloud API' }, to, text, 'otp', true); return res.json({ success: true, expires_in: 300, channel: 'meta' }); }
+    catch (e) { logSend(req.owner, req.user, { id: 'meta', name: 'Meta Cloud API' }, to, text, 'otp', false, e.message); console.error('meta otp:', e.message); if (req.body.fallback === false) throw e; }   // عند الفشل نرسل نصاً عادياً عبر واتساب
+  }
+  await sendWA(req.owner, req.user, to, text, { type: 'otp', sid: req.body.session }); res.json({ success: true, expires_in: 300 });
 }));
 app.post('/api/otp/verify', auth, need('otp'), apiGate, (req, res) => {
   const k = req.owner.id + ':' + norm(req.body.to || req.body.phone || req.body.number), o = otps[k];
