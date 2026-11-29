@@ -584,9 +584,23 @@ app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req,
   for (const k of Object.keys(AJ())) if (AJ()[k].uid === req.owner.id && AJ()[k].state !== 'running') delete AJ()[k];
   AJ()[job.id] = job; save(); runAddJob(job); res.json({ id: job.id, total: nums.length });
 }));
-const jobView = j => ({ id: j.id, state: j.state, waiting: !!j.waiting, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
+const jobView = j => ({ id: j.id, state: j.state, waiting: !!j.waiting, sid: j.sid, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
 app.get('/api/extract/groups/add/:id', auth, need('extract'), (req, res) => { const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); res.json(jobView(j)); });
 app.get('/api/extract/groups/add', auth, need('extract'), (req, res) => { const j = Object.values(AJ()).filter(x => x.uid === req.owner.id).sort((a, b) => b.startedAt - a.startedAt)[0]; res.json(j ? jobView(j) : null); });
+app.post('/api/extract/groups/add/:id/resume', auth, need('extract'), (req, res) => {   // متابعة الأرقام المتبقية
+  const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' });
+  if (j.state === 'running') return res.json(jobView(j));
+  if (Object.values(AJ()).some(x => x.uid === req.owner.id && x.state === 'running')) return res.status(400).json({ error: 'توجد عملية إضافة تعمل حالياً' });
+  if (j.rows.length >= j.nums.length) return res.status(400).json({ error: 'اكتملت كل الأرقام — ابدأ من جديد' });
+  if (!wa[j.sid]?.sock || wa[j.sid].status !== 'connected') return res.status(400).json({ error: 'الجلسة غير متصلة' });
+  Object.assign(j, { state: 'running', stop: false, error: '', endedAt: null }); save(); runAddJob(j); res.json(jobView(j));
+});
+app.delete('/api/extract/groups/add/:id', auth, need('extract'), (req, res) => {   // مسح عملية منتهية للبدء من جديد
+  const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' });
+  if (j.state === 'running') return res.status(400).json({ error: 'أوقف العملية أولاً' });
+  for (const k of Object.keys(AJ())) if (AJ()[k].uid === req.owner.id && AJ()[k].state !== 'running') delete AJ()[k];
+  save(); res.json({ ok: true });
+});
 app.post('/api/extract/groups/add/:id/stop', auth, need('extract'), (req, res) => { const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); j.stop = true; save(); res.json({ ok: true }); });
 app.get('/api/extract/:sid/contacts', auth, need('extract'), wrap(async (req, res) => { const s = liveSock(req, req.params.sid); res.json([...s.contacts].map(([j, n]) => ({ phone: digits(j.split('@')[0]), name: n }))); }));
 app.post('/api/extract/convert', auth, need('extract'), wrap(async (req, res) => {
