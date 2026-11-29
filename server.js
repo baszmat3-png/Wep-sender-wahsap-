@@ -535,34 +535,41 @@ app.get('/api/extract/:sid/groups', auth, need('extract'), wrap(async (req, res)
   res.json(out);
 }));
 /* ---------- إضافة أعضاء إلى مجموعة (مهمة خلفية بفاصل زمني) ---------- */
-const addJobs = {};
+const AJ = () => (db.addJobs && typeof db.addJobs === 'object' ? db.addJobs : (db.addJobs = {}));   // محفوظة في القاعدة لتستمر بعد إعادة التشغيل
+const addRunning = new Set();
 const ADD_MSG = { 200: 'تمت الإضافة ✓', 403: 'الخصوصية تمنع الإضافة', 408: 'غادر المجموعة مؤخراً', 409: 'موجود بالفعل', 401: 'حظر المشرف', 419: 'المجموعة ممتلئة', 500: 'خطأ من واتساب' };
-async function runAddJob(job, req, s, rec) {
-  const o = req.owner, by = req.user;
+async function runAddJob(job) {
+  if (addRunning.has(job.id)) return; addRunning.add(job.id);
   try {
+    const o = db.users.find(u => u.id === job.uid), by = db.users.find(u => u.id === job.by) || o;
+    if (!o) throw new Error('الحساب غير موجود');
     let invite = '';
-    for (job.i = 0; job.i < job.nums.length && !job.stop; job.i++) {
+    for (job.i = job.rows.length; job.i < job.nums.length && !job.stop; job.i++) {
+      let s = wa[job.sid];   // تنتظر الجلسة إن انقطعت (إعادة تشغيل/نشر) حتى 15 دقيقة ثم تكمل
+      for (let w = 0; w < 180 && !job.stop && !(s?.sock && s.status === 'connected'); w++) { job.waiting = true; await sleep(5000); s = wa[job.sid]; }
+      job.waiting = false; if (job.stop) break;
+      if (!(s?.sock && s.status === 'connected')) throw new Error('الجلسة غير متصلة — أعد ربط واتساب ثم ابدأ من جديد');
       const phone = job.nums[job.i], row = { phone, status: '', ok: false };
       try {
         const jid = await resolveJid(s, phone);
         const r = (await s.sock.groupParticipantsUpdate(job.target, [jid], 'add'))?.[0], st = String(r?.status || '500');
         row.ok = st === '200'; row.status = ADD_MSG[st] || ('رمز ' + st);
         if (st === '403' && job.invite) {
-          try { if (!job.iAdmin) throw new Error('رابط الدعوة يتطلب صلاحية مشرف'); invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: rec.id }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
+          try { if (!job.iAdmin) throw new Error('رابط الدعوة يتطلب صلاحية مشرف'); invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: job.sid }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
         }
       } catch (e) { row.status = e.message || 'فشل'; if (e.fatal) { job.error = e.message; job.rows.push(row); job.fail++; break; } }
-      row.ok ? job.ok++ : job.fail++; job.rows.push(row);
+      row.ok ? job.ok++ : job.fail++; job.rows.push(row); save();
       if (job.i < job.nums.length - 1 && !job.stop) await sleep((job.delayMin + Math.random() * (job.delayMax - job.delayMin)) * 1000);
     }
     job.state = job.stop ? 'stopped' : (job.error ? 'error' : 'done');
   } catch (e) { job.state = 'error'; job.error = e.message; }
-  job.endedAt = Date.now();
+  job.endedAt = Date.now(); job.waiting = false; addRunning.delete(job.id); save();
 }
 app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req, res) => {
   const s = liveSock(req, req.params.sid), rec = mySess(req, req.params.sid), b = req.body;
   const target = String(b.target || ''); if (!/@g\.us$/.test(target)) throw new Error('اختر المجموعة الهدف');
   const nums = [...new Set((b.numbers || []).map(norm).filter(Boolean))].slice(0, 500); if (!nums.length) throw new Error('لا توجد أرقام للإضافة');
-  if (Object.values(addJobs).some(j => j.uid === req.owner.id && j.state === 'running')) throw new Error('توجد عملية إضافة تعمل حالياً. انتظر انتهاءها أو أوقفها');
+  if (Object.values(AJ()).some(j => j.uid === req.owner.id && j.state === 'running')) throw new Error('توجد عملية إضافة تعمل حالياً. انتظر انتهاءها أو أوقفها');
   let meta; try { meta = await s.sock.groupMetadata(target); } catch (e) { throw new Error('تعذّر قراءة المجموعة الهدف: ' + e.message); }
   const meIds = [s.sock.user?.id, s.sock.user?.lid, s.sock.user?.phoneNumber].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]);
   const mine = p => [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0]));
@@ -570,14 +577,14 @@ app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req,
   if (!parts.some(mine)) throw new Error('رقم الجلسة ليس عضواً في المجموعة الهدف');
   if (!iAdmin && !meta.memberAddMode) throw new Error('المجموعة الهدف لا تسمح للأعضاء بالإضافة — يجب أن تكون مشرفاً أو أن يفعّل المشرف «إضافة الأعضاء: كل الأعضاء»');
   const delayMin = Math.min(600, Math.max(3, +b.delayMin || 8)), delayMax = Math.min(900, Math.max(delayMin, +b.delayMax || 15));
-  const job = { id: id(), uid: req.owner.id, iAdmin, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
-  for (const k of Object.keys(addJobs)) if (addJobs[k].uid === req.owner.id && addJobs[k].state !== 'running') delete addJobs[k];
-  addJobs[job.id] = job; runAddJob(job, req, s, rec); res.json({ id: job.id, total: nums.length });
+  const job = { id: id(), uid: req.owner.id, by: req.user.id, sid: rec.id, iAdmin, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
+  for (const k of Object.keys(AJ())) if (AJ()[k].uid === req.owner.id && AJ()[k].state !== 'running') delete AJ()[k];
+  AJ()[job.id] = job; save(); runAddJob(job); res.json({ id: job.id, total: nums.length });
 }));
-const jobView = j => ({ id: j.id, state: j.state, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
-app.get('/api/extract/groups/add/:id', auth, need('extract'), (req, res) => { const j = addJobs[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); res.json(jobView(j)); });
-app.get('/api/extract/groups/add', auth, need('extract'), (req, res) => { const j = Object.values(addJobs).filter(x => x.uid === req.owner.id).sort((a, b) => b.startedAt - a.startedAt)[0]; res.json(j ? jobView(j) : null); });
-app.post('/api/extract/groups/add/:id/stop', auth, need('extract'), (req, res) => { const j = addJobs[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); j.stop = true; res.json({ ok: true }); });
+const jobView = j => ({ id: j.id, state: j.state, waiting: !!j.waiting, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
+app.get('/api/extract/groups/add/:id', auth, need('extract'), (req, res) => { const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); res.json(jobView(j)); });
+app.get('/api/extract/groups/add', auth, need('extract'), (req, res) => { const j = Object.values(AJ()).filter(x => x.uid === req.owner.id).sort((a, b) => b.startedAt - a.startedAt)[0]; res.json(j ? jobView(j) : null); });
+app.post('/api/extract/groups/add/:id/stop', auth, need('extract'), (req, res) => { const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); j.stop = true; save(); res.json({ ok: true }); });
 app.get('/api/extract/:sid/contacts', auth, need('extract'), wrap(async (req, res) => { const s = liveSock(req, req.params.sid); res.json([...s.contacts].map(([j, n]) => ({ phone: digits(j.split('@')[0]), name: n }))); }));
 app.post('/api/extract/convert', auth, need('extract'), wrap(async (req, res) => {
   const s = req.body.sid ? liveSock(req, req.body.sid) : null;
@@ -724,5 +731,6 @@ app.listen(process.env.PORT || 3000, '0.0.0.0', async () => {
   console.log('Server running');
   for (const s of db.sessions) if (await hasAuth(s.id)) startWA(s.id).catch(e => console.error('startWA:', e.message));
   db.campaigns.forEach(c => c.status === 'running' && runCampaign(c));
+  Object.values(AJ()).forEach(j => j.state === 'running' && runAddJob(j));   // استئناف الإضافة بعد إعادة التشغيل
 });
 })();
