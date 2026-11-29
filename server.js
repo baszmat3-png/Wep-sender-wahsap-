@@ -516,11 +516,14 @@ const toPN = async (s, j) => {   // يحوّل أي معرّف (رقم/LID) إل
   try { const r = await s.sock?.signalRepository?.lidMapping?.getPNForLID?.(j); if (typeof r === 'string' && r) return digits(r.split('@')[0].split(':')[0]); } catch {}
   return '';
 };
+/* معرّفات رقم الجلسة: الرقم + LID (المجموعات الكبيرة تعرض الأعضاء بـ LID) */
+const meIdsOf = s => { const me = s.sock?.authState?.creds?.me || {}, u = s.sock?.user || {};
+  return [...new Set([u.id, u.lid, u.phoneNumber, me.id, me.lid, me.phoneNumber, s.phone].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]))]; };
 app.get('/api/extract/:sid/groups', auth, need('extract'), wrap(async (req, res) => {
   const s = liveSock(req, req.params.sid); let g, err;
   for (let i = 0; i < 3 && !g; i++) { try { g = await s.sock.groupFetchAllParticipating(); } catch (e) { err = e; await sleep(2500); } }
   if (!g) throw new Error('تعذّر جلب المجموعات من واتساب (' + (err?.message || 'خطأ') + '). انتظر دقيقة وأعد المحاولة');
-  const out = [], meIds = [s.sock.user?.id, s.sock.user?.lid, s.sock.user?.phoneNumber].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]);
+  const out = [], meIds = meIdsOf(s);
   for (const x of Object.values(g)) {
     const members = [];
     for (const p of (x.participants || [])) {
@@ -555,7 +558,7 @@ async function runAddJob(job) {
         const r = (await s.sock.groupParticipantsUpdate(job.target, [jid], 'add'))?.[0], st = String(r?.status || '500');
         row.ok = st === '200'; row.status = ADD_MSG[st] || ('رمز ' + st);
         if (st === '403' && job.invite) {
-          try { if (!job.iAdmin) throw new Error('رابط الدعوة يتطلب صلاحية مشرف'); invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: job.sid }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
+          try { if (!job.iAdmin) { row.status += ' — رابط الدعوة للمشرفين فقط'; throw null; } invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: job.sid }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { if (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; } }
         }
       } catch (e) { row.status = e.message || 'فشل'; if (e.fatal) { job.error = e.message; job.rows.push(row); job.fail++; break; } }
       row.ok ? job.ok++ : job.fail++; job.rows.push(row); save();
@@ -571,11 +574,11 @@ app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req,
   const nums = [...new Set((b.numbers || []).map(norm).filter(Boolean))].slice(0, 500); if (!nums.length) throw new Error('لا توجد أرقام للإضافة');
   if (Object.values(AJ()).some(j => j.uid === req.owner.id && j.state === 'running')) throw new Error('توجد عملية إضافة تعمل حالياً. انتظر انتهاءها أو أوقفها');
   let meta; try { meta = await s.sock.groupMetadata(target); } catch (e) { throw new Error('تعذّر قراءة المجموعة الهدف: ' + e.message); }
-  const meIds = [s.sock.user?.id, s.sock.user?.lid, s.sock.user?.phoneNumber].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]);
+  const meIds = meIdsOf(s);
   const mine = p => [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0]));
   const parts = meta.participants || [], iAdmin = parts.some(p => p.admin && mine(p));
-  if (!parts.some(mine)) throw new Error('رقم الجلسة ليس عضواً في المجموعة الهدف');
-  if (!iAdmin && !meta.memberAddMode) throw new Error('المجموعة الهدف لا تسمح للأعضاء بالإضافة — يجب أن تكون مشرفاً أو أن يفعّل المشرف «إضافة الأعضاء: كل الأعضاء»');
+  // إن لم نتعرّف على رقمك في القائمة (اختلاف LID) لا نمنع — واتساب نفسه يقرر
+  if (parts.some(mine) && !iAdmin && !meta.memberAddMode) throw new Error('المجموعة الهدف لا تسمح للأعضاء بالإضافة — يجب أن تكون مشرفاً أو أن يفعّل المشرف «إضافة الأعضاء: كل الأعضاء»');
   const delayMin = Math.min(600, Math.max(3, +b.delayMin || 8)), delayMax = Math.min(900, Math.max(delayMin, +b.delayMax || 15));
   const job = { id: id(), uid: req.owner.id, by: req.user.id, sid: rec.id, iAdmin, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
   for (const k of Object.keys(AJ())) if (AJ()[k].uid === req.owner.id && AJ()[k].state !== 'running') delete AJ()[k];
