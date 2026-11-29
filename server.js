@@ -22,8 +22,10 @@ for (const p of db.plans) if (/\$/.test(String(p.price))) p.price = (Math.round(
 const PG_URL = process.env.DATABASE_URL || '';
 let pool = null;
 if (PG_URL) { const { Pool } = require('pg'); pool = new Pool({ connectionString: PG_URL, ssl: /localhost|127\.0\.0\.1/.test(PG_URL) ? false : { rejectUnauthorized: false }, max: 5 }); pool.on('error', e => console.error('pg:', e.message)); }
-const pgLoad = async () => { if (!pool) return; await pool.query('CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v jsonb NOT NULL, at timestamptz DEFAULT now())'); const r = await pool.query("SELECT v FROM kv WHERE k='db'"); if (r.rows[0]) db = { ...db, ...r.rows[0].v }; else if (db.users.length) await pgSave(); };
-let pgBusy = Promise.resolve(); const pgSave = (j) => pgBusy = pgBusy.then(() => pool.query("INSERT INTO kv(k,v,at) VALUES('db',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j || JSON.stringify(db)])).catch(e => console.error('pg save failed:', e.message));
+const INSTANCE = require('crypto').randomBytes(8).toString('hex'); let retired = false, ownerSet = false;   // أثناء النشر: النسخة الأحدث تملك القاعدة، والقديمة تتوقف عن الكتابة
+const pgLoad = async () => { if (!pool) return; await pool.query('CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v jsonb NOT NULL, at timestamptz DEFAULT now())');
+  await pool.query("INSERT INTO kv(k,v,at) VALUES('owner',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [JSON.stringify({ id: INSTANCE })]); ownerSet = true; const r = await pool.query("SELECT v FROM kv WHERE k='db'"); if (r.rows[0]) db = { ...db, ...r.rows[0].v }; else if (db.users.length) await pgSave(); };
+let pgBusy = Promise.resolve(); const pgSave = (j) => pgBusy = pgBusy.then(() => (retired ? Promise.resolve() : pool.query("INSERT INTO kv(k,v,at) SELECT 'db',$1::jsonb,now() WHERE COALESCE((SELECT v->>'id' FROM kv WHERE k='owner'),$2)=$2 ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j || JSON.stringify(db), INSTANCE]))).catch(e => console.error('pg save failed:', e.message));
 let t, lastJ = ''; const flush = () => { clearTimeout(t); let j; try { j = JSON.stringify(db); } catch (e) { console.error('stringify failed:', e.message); return; } if (j === lastJ) return; lastJ = j;
   try { const tmp = DB_FILE + '.tmp'; fs.writeFileSync(tmp, j); fs.renameSync(tmp, DB_FILE); } catch (e) { console.error('save failed:', e.message); } if (pool) return pgSave(j); };
 /* حفظ جلسات واتساب (QR) داخل PostgreSQL ليبقى الربط بعد كل نشر */
@@ -43,6 +45,14 @@ async function pgAuthState(sid) {
 const hasAuth = async sid => fs.existsSync(path.join(DIR, 'sessions', sid)) || (!!pool && (await pool.query("SELECT 1 FROM wa_auth WHERE sid=$1 AND k='creds'", [sid]).catch(() => ({ rows: [] }))).rows.length > 0);
 const wipeAuth = async sid => { fs.rmSync(path.join(DIR, 'sessions', sid), { recursive: true, force: true }); if (pool) await pool.query('DELETE FROM wa_auth WHERE sid=$1', [sid]).catch(() => {}); };
 const save = () => { clearTimeout(t); t = setTimeout(flush, 800); };
+if (pool) setInterval(async () => {   // نسخة أحدث بدأت؟ أغلق اتصالات واتساب فوراً وحرّر الأقفال كي تتصل الجديدة بلا تعارض
+  if (retired || !ownerSet) return; let r; try { r = await pool.query("SELECT v->>'id' AS id FROM kv WHERE k='owner'"); } catch { return; }
+  const owner = r.rows[0]?.id; if (!owner || owner === INSTANCE) return;
+  retired = true; console.log('نسخة أحدث من الخادم بدأت — تسليم الجلسات لها');
+  for (const k of Object.keys(wa)) { const x = wa[k]; x.stopped = true; try { x.sock?.end(undefined); } catch {} x.sock = null; }
+  try { lockClient?.release(true); } catch {} lockClient = null;
+  setTimeout(() => process.exit(0), 1500);
+}, 4000).unref?.();
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => { try { await flush(); } catch {} process.exit(0); });   // Render يرسل SIGTERM عند كل نشر: نحفظ فوراً
 const PERSISTENT = DIR !== __dirname || !!pool;
 const id = () => crypto.randomBytes(8).toString('hex');
@@ -150,7 +160,7 @@ const acquireLock = async sid => {
 async function startWA(sid) {
   const rec = db.sessions.find(s => s.id === sid); if (!rec) throw new Error('الجلسة غير موجودة');
   const s = wr(sid);
-  if (s.sock || s.starting) return;
+  if (retired || s.sock || s.starting) return;
   s.starting = true; s.stopped = false;
   try {
     if (!s.locked) { if (!(await acquireLock(sid))) { s.status = 'connecting'; if (!s.retryT) { console.log('جلسة', sid, 'مقفلة بنسخة أخرى من الخادم، إعادة المحاولة بعد 5 ث'); s.retryT = setTimeout(() => { s.retryT = null; startWA(sid).catch(() => {}); }, 5000); } return; } s.locked = true; }
@@ -183,7 +193,10 @@ async function startWA(sid) {
         console.log('wa close', sid, 'code', code, u.lastDisconnect?.error?.message || '');
         s.sock = null; s.status = 'idle'; s.qr = null;
         if (s.stopped) return;
-        if (code === DisconnectReason.loggedOut) { await wipeAuth(sid); s.phone = null; rec.phone = null; save(); notifyDown(rec, 'تم تسجيل الخروج من الجلسة'); }
+        const conflict = /conflict|replaced/i.test(u.lastDisconnect?.error?.message || '');
+        if (retired) return;
+        if (code === DisconnectReason.loggedOut && conflict) { console.error('الجلسة', sid, 'تعارض اتصال (conflict) — لن نحذف المفاتيح، إعادة المحاولة بعد 20 ث'); setTimeout(() => startWA(sid).catch(() => {}), 20000); }
+        else if (code === DisconnectReason.loggedOut) { await wipeAuth(sid); s.phone = null; rec.phone = null; save(); notifyDown(rec, 'تم تسجيل الخروج من الجلسة'); }
         else if (code === DisconnectReason.connectionReplaced) { console.error('الجلسة', sid, 'استُبدل اتصالها من جهاز/نسخة أخرى — انتظار 90 ث قبل إعادة المحاولة'); setTimeout(() => startWA(sid).catch(() => {}), 90000); }   // لا نتصارع مع النسخة الأخرى
         else { if (was) notifyDown(rec, 'انقطع اتصال الجلسة وجارٍ إعادة الاتصال'); setTimeout(() => startWA(sid).catch(() => {}), 3000); }
       }
@@ -737,7 +750,7 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'المسار غير
 app.use((err, req, res, next) => { console.error(err); res.status(err.status || 500).json({ error: err.status === 400 ? 'بيانات غير صالحة' : 'خطأ في الخادم: ' + err.message }); });
 
 /* نسخة احتياطية دورية داخل PostgreSQL كل 6 ساعات (آخر نسختين) */
-if (pool) setInterval(async () => { try { const j = JSON.stringify(db); await pool.query("INSERT INTO kv(k,v,at) SELECT 'db_bak2', v, at FROM kv WHERE k='db_bak1' ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=EXCLUDED.at"); await pool.query("INSERT INTO kv(k,v,at) VALUES('db_bak1',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j]); } catch (e) { console.error('backup:', e.message); } }, 6 * 3600e3).unref?.();
+if (pool) setInterval(async () => { if (retired) return; try { const j = JSON.stringify(db); await pool.query("INSERT INTO kv(k,v,at) SELECT 'db_bak2', v, at FROM kv WHERE k='db_bak1' ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=EXCLUDED.at"); await pool.query("INSERT INTO kv(k,v,at) VALUES('db_bak1',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j]); } catch (e) { console.error('backup:', e.message); } }, 6 * 3600e3).unref?.();
 
 /* ---------- منع الخمول على Render: الخادم ينبّه نفسه كل 10 دقائق ---------- */
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '';
