@@ -180,6 +180,7 @@ async function startWA(sid) {
       if (u.connection === 'open') { s.status = 'connected'; s.qr = null; s.phone = sock.user.id.split(':')[0]; rec.phone = s.phone; save(); }
       if (u.connection === 'close') {
         const code = u.lastDisconnect?.error?.output?.statusCode, was = s.status === 'connected';
+        console.log('wa close', sid, 'code', code, u.lastDisconnect?.error?.message || '');
         s.sock = null; s.status = 'idle'; s.qr = null;
         if (s.stopped) return;
         if (code === DisconnectReason.loggedOut) { await wipeAuth(sid); s.phone = null; rec.phone = null; save(); notifyDown(rec, 'تم تسجيل الخروج من الجلسة'); }
@@ -549,8 +550,13 @@ async function runAddJob(job) {
     let invite = '';
     for (job.i = job.rows.length; job.i < job.nums.length && !job.stop; job.i++) {
       let s = wa[job.sid];   // تنتظر الجلسة إن انقطعت (إعادة تشغيل/نشر) حتى 15 دقيقة ثم تكمل
-      for (let w = 0; w < 180 && !job.stop && !(s?.sock && s.status === 'connected'); w++) { job.waiting = true; await sleep(5000); s = wa[job.sid]; }
-      job.waiting = false; if (job.stop) break;
+      for (let w = 0; w < 180 && !job.stop && !(s?.sock && s.status === 'connected'); w++) {
+        job.waiting = true; job.waitWhy = s?.status || 'idle';
+        if (s?.status === 'qr' || !db.sessions.some(x => x.id === job.sid)) throw new Error('الجلسة خرجت من واتساب — افتح الجلسات وامسح QR من جديد ثم اضغط «متابعة المتبقي»');
+        if (w % 6 === 0 && !s?.sock && !s?.starting) { if (w === 0) console.log('add-job', job.id, 'session', job.sid, 'not connected (' + job.waitWhy + ') — reconnecting'); startWA(job.sid).catch(e => console.error('startWA:', e.message)); }   // نوقظ الجلسة بأنفسنا
+        await sleep(5000); s = wa[job.sid];
+      }
+      job.waiting = false; job.waitWhy = ''; if (job.stop) break;
       if (!(s?.sock && s.status === 'connected')) throw new Error('الجلسة غير متصلة — أعد ربط واتساب ثم ابدأ من جديد');
       const phone = job.nums[job.i], row = { phone, status: '', ok: false };
       try {
@@ -584,7 +590,7 @@ app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req,
   for (const k of Object.keys(AJ())) if (AJ()[k].uid === req.owner.id && AJ()[k].state !== 'running') delete AJ()[k];
   AJ()[job.id] = job; save(); runAddJob(job); res.json({ id: job.id, total: nums.length });
 }));
-const jobView = j => ({ id: j.id, state: j.state, waiting: !!j.waiting, sid: j.sid, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
+const jobView = j => ({ id: j.id, state: j.state, waiting: !!j.waiting, waitWhy: j.waitWhy || '', sid: j.sid, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
 app.get('/api/extract/groups/add/:id', auth, need('extract'), (req, res) => { const j = AJ()[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); res.json(jobView(j)); });
 app.get('/api/extract/groups/add', auth, need('extract'), (req, res) => { const j = Object.values(AJ()).filter(x => x.uid === req.owner.id).sort((a, b) => b.startedAt - a.startedAt)[0]; res.json(j ? jobView(j) : null); });
 app.post('/api/extract/groups/add/:id/resume', auth, need('extract'), (req, res) => {   // متابعة الأرقام المتبقية
