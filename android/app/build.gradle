@@ -13,9 +13,18 @@ android {
         applicationId 'com.wpsender.app'
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName '1.2'
+        versionCode 4
+        versionName '1.3'
         buildConfigField 'String', 'APP_URL', "\"${appUrl}\""
+    }
+    // توقيع ثابت: كل نسخة APK تُبنى بنفس البصمة، فيتحدّث التطبيق فوق القديم دون حذفه ودون فقدان تسجيل الدخول
+    signingConfigs {
+        stable {
+            storeFile file('wpsender.keystore')
+            storePassword 'wpsender-stable'
+            keyAlias 'wpsender'
+            keyPassword 'wpsender-stable'
+        }
     }
     buildFeatures { buildConfig true }
     compileOptions {
@@ -23,6 +32,7 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
     buildTypes {
-        release { minifyEnabled false }
+        debug { signingConfig signingConfigs.stable }
+        release { minifyEnabled false; signingConfig signingConfigs.stable }
     }
 }
