@@ -520,7 +520,7 @@ app.get('/api/extract/:sid/groups', auth, need('extract'), wrap(async (req, res)
   const s = liveSock(req, req.params.sid); let g, err;
   for (let i = 0; i < 3 && !g; i++) { try { g = await s.sock.groupFetchAllParticipating(); } catch (e) { err = e; await sleep(2500); } }
   if (!g) throw new Error('تعذّر جلب المجموعات من واتساب (' + (err?.message || 'خطأ') + '). انتظر دقيقة وأعد المحاولة');
-  const out = [];
+  const out = [], meIds = [s.sock.user?.id, s.sock.user?.lid, s.sock.user?.phoneNumber].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]);
   for (const x of Object.values(g)) {
     const members = [];
     for (const p of (x.participants || [])) {
@@ -528,10 +528,52 @@ app.get('/api/extract/:sid/groups', auth, need('extract'), wrap(async (req, res)
       let phone = await toPN(s, j); if (!phone && p.lid) phone = await toPN(s, p.lid); if (!phone && p.phoneNumber) phone = digits(p.phoneNumber);
       members.push({ id: j, phone, admin: !!p.admin });
     }
-    out.push({ id: x.id, name: x.subject || '', size: members.length, hidden: members.filter(m => !m.phone).length, members });
+    const iAdmin = (x.participants || []).some(p => p.admin && [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0])));
+    out.push({ id: x.id, name: x.subject || '', iAdmin, size: members.length, hidden: members.filter(m => !m.phone).length, members });
   }
   res.json(out);
 }));
+/* ---------- إضافة أعضاء إلى مجموعة (مهمة خلفية بفاصل زمني) ---------- */
+const addJobs = {};
+const ADD_MSG = { 200: 'تمت الإضافة ✓', 403: 'الخصوصية تمنع الإضافة', 408: 'غادر المجموعة مؤخراً', 409: 'موجود بالفعل', 401: 'حظر المشرف', 419: 'المجموعة ممتلئة', 500: 'خطأ من واتساب' };
+async function runAddJob(job, req, s, rec) {
+  const o = req.owner, by = req.user;
+  try {
+    let invite = '';
+    for (job.i = 0; job.i < job.nums.length && !job.stop; job.i++) {
+      const phone = job.nums[job.i], row = { phone, status: '', ok: false };
+      try {
+        const jid = await resolveJid(s, phone);
+        const r = (await s.sock.groupParticipantsUpdate(job.target, [jid], 'add'))?.[0], st = String(r?.status || '500');
+        row.ok = st === '200'; row.status = ADD_MSG[st] || ('رمز ' + st);
+        if (st === '403' && job.invite) {
+          try { invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: rec.id }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
+        }
+      } catch (e) { row.status = e.message || 'فشل'; if (e.fatal) { job.error = e.message; job.rows.push(row); job.fail++; break; } }
+      row.ok ? job.ok++ : job.fail++; job.rows.push(row);
+      if (job.i < job.nums.length - 1 && !job.stop) await sleep((job.delayMin + Math.random() * (job.delayMax - job.delayMin)) * 1000);
+    }
+    job.state = job.stop ? 'stopped' : (job.error ? 'error' : 'done');
+  } catch (e) { job.state = 'error'; job.error = e.message; }
+  job.endedAt = Date.now();
+}
+app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req, res) => {
+  const s = liveSock(req, req.params.sid), rec = mySess(req, req.params.sid), b = req.body;
+  const target = String(b.target || ''); if (!/@g\.us$/.test(target)) throw new Error('اختر المجموعة الهدف');
+  const nums = [...new Set((b.numbers || []).map(norm).filter(Boolean))].slice(0, 500); if (!nums.length) throw new Error('لا توجد أرقام للإضافة');
+  if (Object.values(addJobs).some(j => j.uid === req.owner.id && j.state === 'running')) throw new Error('توجد عملية إضافة تعمل حالياً. انتظر انتهاءها أو أوقفها');
+  let meta; try { meta = await s.sock.groupMetadata(target); } catch (e) { throw new Error('تعذّر قراءة المجموعة الهدف: ' + e.message); }
+  const meIds = [s.sock.user?.id, s.sock.user?.lid, s.sock.user?.phoneNumber].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]);
+  if (!(meta.participants || []).some(p => p.admin && [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0])))) throw new Error('يجب أن يكون رقم الجلسة مشرفاً في المجموعة الهدف');
+  const delayMin = Math.min(600, Math.max(3, +b.delayMin || 8)), delayMax = Math.min(900, Math.max(delayMin, +b.delayMax || 15));
+  const job = { id: id(), uid: req.owner.id, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
+  for (const k of Object.keys(addJobs)) if (addJobs[k].uid === req.owner.id && addJobs[k].state !== 'running') delete addJobs[k];
+  addJobs[job.id] = job; runAddJob(job, req, s, rec); res.json({ id: job.id, total: nums.length });
+}));
+const jobView = j => ({ id: j.id, state: j.state, total: j.nums.length, done: j.rows.length, ok: j.ok, fail: j.fail, error: j.error || '', targetName: j.targetName, delayMin: j.delayMin, delayMax: j.delayMax, rows: j.rows.slice(-300) });
+app.get('/api/extract/groups/add/:id', auth, need('extract'), (req, res) => { const j = addJobs[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); res.json(jobView(j)); });
+app.get('/api/extract/groups/add', auth, need('extract'), (req, res) => { const j = Object.values(addJobs).filter(x => x.uid === req.owner.id).sort((a, b) => b.startedAt - a.startedAt)[0]; res.json(j ? jobView(j) : null); });
+app.post('/api/extract/groups/add/:id/stop', auth, need('extract'), (req, res) => { const j = addJobs[req.params.id]; if (!j || j.uid !== req.owner.id) return res.status(404).json({ error: 'العملية غير موجودة' }); j.stop = true; res.json({ ok: true }); });
 app.get('/api/extract/:sid/contacts', auth, need('extract'), wrap(async (req, res) => { const s = liveSock(req, req.params.sid); res.json([...s.contacts].map(([j, n]) => ({ phone: digits(j.split('@')[0]), name: n }))); }));
 app.post('/api/extract/convert', auth, need('extract'), wrap(async (req, res) => {
   const s = req.body.sid ? liveSock(req, req.body.sid) : null;
