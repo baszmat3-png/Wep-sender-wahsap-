@@ -6,7 +6,7 @@ process.on('unhandledRejection', e => console.error('unhandledRejection:', e));
 
 let DIR = process.env.DATA_DIR || __dirname;           // على Render اربطه بـ Persistent Disk
 try { fs.mkdirSync(DIR, { recursive: true }); fs.accessSync(DIR, fs.constants.W_OK); }
-catch (e) { console.error('DATA_DIR غير قابل للكتابة (' + DIR + ') — سيتم استخدام مجلد المشروع. أضف Disk على Render:', e.message); DIR = __dirname; }
+catch (e) { if (process.env.DATABASE_URL) console.log('DATA_DIR (' + DIR + ') غير متاح — لا مشكلة: التخزين الدائم في PostgreSQL، والملف المحلي نسخة مؤقتة فقط'); else console.error('DATA_DIR غير قابل للكتابة (' + DIR + ') — سيتم استخدام مجلد المشروع. أضف Disk على Render أو DATABASE_URL:', e.message); DIR = __dirname; }
 const DB_FILE = path.join(DIR, 'data.json');
 let SECRET = process.env.JWT_SECRET || 'change-me-in-render-env';   // يُستبدل عند الإقلاع بسرّ ثابت محفوظ في القاعدة إن لم يُضبط JWT_SECRET
 const TRIAL_DAYS = +process.env.TRIAL_DAYS || 2, TRIAL_MSGS = +process.env.TRIAL_MSGS || 30;
