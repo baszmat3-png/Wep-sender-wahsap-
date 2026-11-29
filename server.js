@@ -529,7 +529,8 @@ app.get('/api/extract/:sid/groups', auth, need('extract'), wrap(async (req, res)
       members.push({ id: j, phone, admin: !!p.admin });
     }
     const iAdmin = (x.participants || []).some(p => p.admin && [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0])));
-    out.push({ id: x.id, name: x.subject || '', iAdmin, size: members.length, hidden: members.filter(m => !m.phone).length, members });
+    const canAdd = iAdmin || !!x.memberAddMode;   // مشرف، أو المجموعة تسمح لكل الأعضاء بالإضافة
+    out.push({ id: x.id, name: x.subject || '', iAdmin, canAdd, size: members.length, hidden: members.filter(m => !m.phone).length, members });
   }
   res.json(out);
 }));
@@ -547,7 +548,7 @@ async function runAddJob(job, req, s, rec) {
         const r = (await s.sock.groupParticipantsUpdate(job.target, [jid], 'add'))?.[0], st = String(r?.status || '500');
         row.ok = st === '200'; row.status = ADD_MSG[st] || ('رمز ' + st);
         if (st === '403' && job.invite) {
-          try { invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: rec.id }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
+          try { if (!job.iAdmin) throw new Error('رابط الدعوة يتطلب صلاحية مشرف'); invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: rec.id }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
         }
       } catch (e) { row.status = e.message || 'فشل'; if (e.fatal) { job.error = e.message; job.rows.push(row); job.fail++; break; } }
       row.ok ? job.ok++ : job.fail++; job.rows.push(row);
@@ -564,9 +565,12 @@ app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req,
   if (Object.values(addJobs).some(j => j.uid === req.owner.id && j.state === 'running')) throw new Error('توجد عملية إضافة تعمل حالياً. انتظر انتهاءها أو أوقفها');
   let meta; try { meta = await s.sock.groupMetadata(target); } catch (e) { throw new Error('تعذّر قراءة المجموعة الهدف: ' + e.message); }
   const meIds = [s.sock.user?.id, s.sock.user?.lid, s.sock.user?.phoneNumber].filter(Boolean).map(v => String(v).split('@')[0].split(':')[0]);
-  if (!(meta.participants || []).some(p => p.admin && [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0])))) throw new Error('يجب أن يكون رقم الجلسة مشرفاً في المجموعة الهدف');
+  const mine = p => [p.id, p.lid, p.phoneNumber, p.jid].some(v => v && meIds.includes(String(v).split('@')[0].split(':')[0]));
+  const parts = meta.participants || [], iAdmin = parts.some(p => p.admin && mine(p));
+  if (!parts.some(mine)) throw new Error('رقم الجلسة ليس عضواً في المجموعة الهدف');
+  if (!iAdmin && !meta.memberAddMode) throw new Error('المجموعة الهدف لا تسمح للأعضاء بالإضافة — يجب أن تكون مشرفاً أو أن يفعّل المشرف «إضافة الأعضاء: كل الأعضاء»');
   const delayMin = Math.min(600, Math.max(3, +b.delayMin || 8)), delayMax = Math.min(900, Math.max(delayMin, +b.delayMax || 15));
-  const job = { id: id(), uid: req.owner.id, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
+  const job = { id: id(), uid: req.owner.id, iAdmin, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
   for (const k of Object.keys(addJobs)) if (addJobs[k].uid === req.owner.id && addJobs[k].state !== 'running') delete addJobs[k];
   addJobs[job.id] = job; runAddJob(job, req, s, rec); res.json({ id: job.id, total: nums.length });
 }));

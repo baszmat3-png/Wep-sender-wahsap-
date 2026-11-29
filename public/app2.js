@@ -88,11 +88,11 @@ const drawGx=()=>{const el=document.getElementById('gxb');if(!el)return;
  else el.innerHTML=`<label>الصق معرفات (JID/LID) واحداً في كل سطر</label><textarea id="gxi" rows="6" dir="ltr" placeholder="9647XXXXXXXXX@s.whatsapp.net"></textarea><button class="btn" onclick="gxConv()">تحويل</button>${GX.conv.length?`<div class="tw" style="margin-top:12px"><table><tr><th>المعرف</th><th>الرقم</th></tr>${GX.conv.map(c=>row([`<small dir="ltr">${esc(c.id)}</small>`,c.phone?`<span dir="ltr">+${esc(c.phone)}</span>`:'<span class="badge x">غير معروف</span>'])).join('')}</table></div><button class="btn s" style="margin-top:8px" onclick="downloadCSV('converted.csv',[['المعرف','الرقم'],...GX.conv.map(c=>[c.id,c.phone||''])])">تصدير CSV</button>`:''}`};
 window.gxFetch=A(async()=>{GX.sid=gxs.value;if(!GX.sid)throw new Error('اختر جلسة متصلة');const [c,g]=await Promise.all([api(`/extract/${GX.sid}/contacts`).catch(()=>[]),api(`/extract/${GX.sid}/groups`)]);GX.contacts=c;GX.groups=g;drawGx();toast('تم جلب البيانات ✓')});
 /* --- إضافة أعضاء إلى مجموعة --- */
-const drawAdd=el=>{const adm=GX.groups.filter(g=>g.iAdmin);
- el.innerHTML=`<div class="ban"><span>⚠️ الإضافة الجماعية السريعة قد تعرّض الرقم للحظر. استخدم فاصلاً كبيراً (10 ثوانٍ فأكثر) وعدداً قليلاً يومياً. يجب أن يكون رقم الجلسة <b>مشرفاً</b> في المجموعة الهدف، ومن تمنعهم خصوصيتهم لا يمكن إضافتهم مباشرة (يمكنك إرسال رابط دعوة لهم).</span></div>
+const drawAdd=el=>{const adm=GX.groups.filter(g=>g.canAdd??g.iAdmin);
+ el.innerHTML=`<div class="ban"><span>⚠️ الإضافة الجماعية السريعة قد تعرّض الرقم للحظر. استخدم فاصلاً كبيراً (10 ثوانٍ فأكثر) وعدداً قليلاً يومياً. يجب أن يكون رقم الجلسة <b>مشرفاً</b> في المجموعة الهدف <b>أو عضواً</b> فيها والإضافة متاحة لكل الأعضاء، ومن تمنعهم خصوصيتهم لا يمكن إضافتهم مباشرة (يمكن إرسال رابط دعوة لهم إن كنت مشرفاً).</span></div>
  ${GX.groups.length?'':'<p class="hint">اضغط "جلب البيانات" أولاً.</p>'}
  <label>1) المجموعة المصدر (اختياري)</label>${sel('adsrc',[['','— بدون: سأكتب الأرقام يدوياً —'],...GX.groups.map((g,i)=>[i,`${g.name||'(بدون اسم)'} (${g.size})`])],GX.src)}
- <label>2) المجموعة الهدف (التي أنت مشرف فيها)</label>${sel('adtg',adm.length?adm.map(g=>[g.id,`${g.name||'(بدون اسم)'} (${g.size})`]):[['','لا توجد مجموعات أنت مشرف فيها']],GX.tg)}
+ <label>2) المجموعة الهدف (أنت مشرف فيها أو الإضافة متاحة للأعضاء)</label>${sel('adtg',adm.length?adm.map(g=>[g.id,`${g.name||'(بدون اسم)'} (${g.size})${g.iAdmin?' — مشرف':''}`]):[['','لا توجد مجموعات تتيح لك الإضافة']],GX.tg)}
  <label class="chk"><input type="checkbox" id="adskip" checked> استبعاد من هم موجودون في المجموعة الهدف</label>
  <button class="btn g s" style="margin-top:8px" onclick="adFill()">تعبئة الأرقام من المجموعة المصدر</button>
  <label>3) الأرقام (واحد في كل سطر، حتى 500)</label><textarea id="adnums" class="phones" rows="6" dir="ltr" placeholder="9647XXXXXXXXX">${esc(GX.adnums||'')}</textarea><p class="hint" id="adcnt"></p>
