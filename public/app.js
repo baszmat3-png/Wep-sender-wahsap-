@@ -27,7 +27,8 @@ V.dash=async()=>{const s=await api('/stats'),b=U.sub,pc=Math.min(100,b.used/b.li
 
 /* --- ربط واتساب (جلسات متعددة) --- */
 let SS={items:[],max:1};
-const sessCard=s=>`<div class="card sess ${s.status=='connected'?'ok':''}"><div class="sh"><div><h3 style="margin:0">${esc(s.name)}</h3><div class="ph" dir="ltr">${s.phone?'+'+esc(s.phone):'—'}</div></div>${stBadge(s.status)}</div>
+const closeNote=s=>s.lastClose&&s.status!='connected'?`<p class="hint" style="color:#d97706">آخر انقطاع: ${esc(s.lastClose.why)} • ${fmt(s.lastClose.at)}</p>`:'';
+const sessCard=s=>`<div class="card sess ${s.status=='connected'?'ok':''}"><div class="sh"><div><h3 style="margin:0">${esc(s.name)}</h3><div class="ph" dir="ltr">${s.phone?'+'+esc(s.phone):'—'}</div></div>${stBadge(s.status)}</div>${closeNote(s)}
  ${s.isDefault?'<span class="badge y">⭐ الحساب الافتراضي</span>':''}
  <div class="idr"><span>ID</span><code dir="ltr">${s.id}</code><button class="ib" onclick="copyId('${s.id}')">${ic('copy')}</button></div>
  <small style="color:var(--m);display:block;margin:8px 0">تم الإنشاء: ${day(s.at)}${s.lastAt?' • آخر إرسال: '+fmt(s.lastAt):''}</small>

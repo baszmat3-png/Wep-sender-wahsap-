@@ -192,6 +192,7 @@ async function startWA(sid) {
         const code = u.lastDisconnect?.error?.output?.statusCode, was = s.status === 'connected';
         console.log('wa close', sid, 'code', code, u.lastDisconnect?.error?.message || '');
         s.sock = null; s.status = 'idle'; s.qr = null;
+        { const R = { 401: 'تم تسجيل الخروج من واتساب (من الهاتف أو بقرار واتساب)', 403: 'واتساب قيّد الحساب/الرقم', 408: 'انتهت مهلة الاتصال', 411: 'مشكلة في مزامنة الجلسة', 428: 'أُغلق الاتصال', 440: 'استُبدل الاتصال من جهاز/نسخة أخرى', 500: 'جلسة تالفة', 515: 'إعادة تشغيل مطلوبة من واتساب' }; rec.lastClose = { code: code || 0, why: R[code] || ('سبب غير معروف' + (code ? ' (' + code + ')' : '')), at: new Date().toISOString() }; console.error('انقطاع الجلسة', sid, rec.lastClose.code, rec.lastClose.why); save(); }
         if (s.stopped) return;
         const conflict = /conflict|replaced/i.test(u.lastDisconnect?.error?.message || '');
         if (retired) return;
@@ -387,7 +388,7 @@ app.post('/api/settings', auth, wrap(async (req, res) => {
 app.post('/api/ai/test', auth, need('ai'), wrap(async (req, res) => { const t0 = Date.now(); const r = await aiChat(req.owner.ai, [{ role: 'user', content: 'قل: تم الاتصال' }], 0); res.json({ ok: true, reply: r.slice(0, 100), ms: Date.now() - t0 }); }));
 
 /* ---------- الجلسات (واتساب) ---------- */
-const sessView = r => { const s = wa[r.id] || {}; return { id: r.id, name: r.name, isDefault: !!r.isDefault, at: r.at, status: s.status || 'idle', qr: s.qr || null, phone: s.phone || r.phone || null, sent: r.sent || 0, failed: r.failed || 0, lastAt: r.lastAt || null }; };
+const sessView = r => { const s = wa[r.id] || {}; return { id: r.id, name: r.name, isDefault: !!r.isDefault, at: r.at, status: s.status || 'idle', qr: s.qr || null, phone: s.phone || r.phone || null, sent: r.sent || 0, failed: r.failed || 0, lastAt: r.lastAt || null, lastClose: r.lastClose || null }; };
 const mySess = (req, sid) => { const r = db.sessions.find(s => s.id === sid && s.uid === req.owner.id); if (!r) throw new Error('الجلسة غير موجودة'); return r; };
 app.get('/api/sessions', auth, (req, res) => res.json({ max: maxSessions(req.owner), items: db.sessions.filter(s => s.uid === req.owner.id).map(sessView) }));
 app.post('/api/sessions', auth, mainOnly, wrap(async (req, res) => {
@@ -555,37 +556,37 @@ app.get('/api/extract/:sid/groups', auth, need('extract'), wrap(async (req, res)
 const AJ = () => (db.addJobs && typeof db.addJobs === 'object' ? db.addJobs : (db.addJobs = {}));   // محفوظة في القاعدة لتستمر بعد إعادة التشغيل
 const addRunning = new Set();
 const ADD_MSG = { 200: 'تمت الإضافة ✓', 403: 'الخصوصية تمنع الإضافة', 408: 'غادر المجموعة مؤخراً', 409: 'موجود بالفعل', 401: 'حظر المشرف', 419: 'المجموعة ممتلئة', 500: 'خطأ من واتساب' };
-async function runAddJob(job) {
-  if (addRunning.has(job.id)) return; addRunning.add(job.id);
+const ADD_DAILY_CAP = 60;   // حد أمان يومي لكل جلسة: الإضافة الجماعية من أسرع أسباب فصل الجلسة وحظر الرقم
+async function runAddJob(job, req, s, rec) {
+  const o = req.owner, by = req.user;
+  const tday = () => new Date().toISOString().slice(0, 10), used = () => (rec.adds?.d === tday() ? rec.adds.n : 0);
   try {
-    const o = db.users.find(u => u.id === job.uid), by = db.users.find(u => u.id === job.by) || o;
-    if (!o) throw new Error('الحساب غير موجود');
-    let invite = '';
-    for (job.i = job.rows.length; job.i < job.nums.length && !job.stop; job.i++) {
-      let s = wa[job.sid];   // تنتظر الجلسة إن انقطعت (إعادة تشغيل/نشر) حتى 15 دقيقة ثم تكمل
-      for (let w = 0; w < 180 && !job.stop && !(s?.sock && s.status === 'connected'); w++) {
-        job.waiting = true; job.waitWhy = s?.status || 'idle';
-        if (s?.status === 'qr' || !db.sessions.some(x => x.id === job.sid)) throw new Error('الجلسة خرجت من واتساب — افتح الجلسات وامسح QR من جديد ثم اضغط «متابعة المتبقي»');
-        if (w % 6 === 0 && !s?.sock && !s?.starting) { if (w === 0) console.log('add-job', job.id, 'session', job.sid, 'not connected (' + job.waitWhy + ') — reconnecting'); startWA(job.sid).catch(e => console.error('startWA:', e.message)); }   // نوقظ الجلسة بأنفسنا
-        await sleep(5000); s = wa[job.sid];
-      }
-      job.waiting = false; job.waitWhy = ''; if (job.stop) break;
-      if (!(s?.sock && s.status === 'connected')) throw new Error('الجلسة غير متصلة — أعد ربط واتساب ثم ابدأ من جديد');
+    let invite = '', added = 0;
+    for (job.i = 0; job.i < job.nums.length && !job.stop; job.i++) {
+      if (s.status !== 'connected' || !s.sock) { job.error = 'انقطع اتصال الجلسة، أُوقفت العملية لحمايتها'; break; }
+      if (used() >= ADD_DAILY_CAP) { job.error = `بلغت حد الأمان اليومي (${ADD_DAILY_CAP} إضافة). أكمل غداً لتجنب فصل الرقم`; break; }
       const phone = job.nums[job.i], row = { phone, status: '', ok: false };
       try {
-        const jid = await resolveJid(s, phone);
+        const jid = phone + '@s.whatsapp.net';   // بلا فحص onWhatsApp مسبق: تقليل الطلبات المريبة على واتساب
         const r = (await s.sock.groupParticipantsUpdate(job.target, [jid], 'add'))?.[0], st = String(r?.status || '500');
-        row.ok = st === '200'; row.status = ADD_MSG[st] || ('رمز ' + st);
+        row.ok = st === '200'; row.status = ADD_MSG[st] || (st === '404' ? 'الرقم غير مسجّل في واتساب' : 'رمز ' + st);
+        rec.adds = { d: tday(), n: used() + 1 }; save();
         if (st === '403' && job.invite) {
-          try { if (!job.iAdmin) { row.status += ' — رابط الدعوة للمشرفين فقط'; throw null; } invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: job.sid }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { if (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; } }
+          try { invite ||= await s.sock.groupInviteCode(job.target); await sendWA(o, by, phone, `${job.inviteText || 'مرحباً، تمت دعوتك للانضمام إلى مجموعتنا:'}\nhttps://chat.whatsapp.com/${invite}`, { type: 'invite', sid: rec.id }); row.status += ' — أُرسل رابط الدعوة'; } catch (e) { row.status += ' — تعذّر إرسال الدعوة'; if (e.fatal) throw e; }
         }
-      } catch (e) { row.status = e.message || 'فشل'; if (e.fatal) { job.error = e.message; job.rows.push(row); job.fail++; break; } }
-      row.ok ? job.ok++ : job.fail++; job.rows.push(row); save();
-      if (job.i < job.nums.length - 1 && !job.stop) await sleep((job.delayMin + Math.random() * (job.delayMax - job.delayMin)) * 1000);
+      } catch (e) {
+        row.status = e.message || 'فشل';
+        if (e.fatal || /rate-overlimit|429|forbidden|not-authorized|Connection Closed|Stream Errored|Precondition/i.test(e.message || '')) { job.error = 'أوقفتُ العملية فوراً لحماية الرقم: ' + (e.message || 'خطأ من واتساب'); job.rows.push(row); job.fail++; break; }
+      }
+      row.ok ? (job.ok++, added++) : job.fail++; job.rows.push(row);
+      if (job.i < job.nums.length - 1 && !job.stop) {
+        await sleep((job.delayMin + Math.random() * (job.delayMax - job.delayMin)) * 1000);
+        if (added > 0 && added % 10 === 0 && row.ok) await sleep((60 + Math.random() * 60) * 1000);   // استراحة 1-2 دقيقة كل 10 إضافات
+      }
     }
     job.state = job.stop ? 'stopped' : (job.error ? 'error' : 'done');
   } catch (e) { job.state = 'error'; job.error = e.message; }
-  job.endedAt = Date.now(); job.waiting = false; addRunning.delete(job.id); save();
+  job.endedAt = Date.now();
 }
 app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req, res) => {
   const s = liveSock(req, req.params.sid), rec = mySess(req, req.params.sid), b = req.body;
@@ -598,7 +599,7 @@ app.post('/api/extract/:sid/groups/add', auth, need('extract'), wrap(async (req,
   const parts = meta.participants || [], iAdmin = parts.some(p => p.admin && mine(p));
   // إن لم نتعرّف على رقمك في القائمة (اختلاف LID) لا نمنع — واتساب نفسه يقرر
   if (parts.some(mine) && !iAdmin && !meta.memberAddMode) throw new Error('المجموعة الهدف لا تسمح للأعضاء بالإضافة — يجب أن تكون مشرفاً أو أن يفعّل المشرف «إضافة الأعضاء: كل الأعضاء»');
-  const delayMin = Math.min(600, Math.max(3, +b.delayMin || 8)), delayMax = Math.min(900, Math.max(delayMin, +b.delayMax || 15));
+  const delayMin = Math.min(600, Math.max(10, +b.delayMin || 15)), delayMax = Math.min(900, Math.max(delayMin + 5, +b.delayMax || 30));
   const job = { id: id(), uid: req.owner.id, by: req.user.id, sid: rec.id, iAdmin, target, targetName: meta.subject || '', nums, i: 0, ok: 0, fail: 0, rows: [], state: 'running', delayMin, delayMax, invite: !!b.invite, inviteText: String(b.inviteText || '').slice(0, 300), startedAt: Date.now() };
   for (const k of Object.keys(AJ())) if (AJ()[k].uid === req.owner.id && AJ()[k].state !== 'running') delete AJ()[k];
   AJ()[job.id] = job; save(); runAddJob(job); res.json({ id: job.id, total: nums.length });
