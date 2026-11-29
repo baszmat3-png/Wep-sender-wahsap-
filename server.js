@@ -153,7 +153,7 @@ async function startWA(sid) {
   if (s.sock || s.starting) return;
   s.starting = true; s.stopped = false;
   try {
-    if (!s.locked) { if (!(await acquireLock(sid))) { s.status = 'connecting'; console.log('جلسة', sid, 'مقفلة بنسخة أخرى من الخادم، إعادة المحاولة بعد 5 ث'); setTimeout(() => startWA(sid).catch(() => {}), 5000); return; } s.locked = true; }
+    if (!s.locked) { if (!(await acquireLock(sid))) { s.status = 'connecting'; if (!s.retryT) { console.log('جلسة', sid, 'مقفلة بنسخة أخرى من الخادم، إعادة المحاولة بعد 5 ث'); s.retryT = setTimeout(() => { s.retryT = null; startWA(sid).catch(() => {}); }, 5000); } return; } s.locked = true; }
     const dir = path.join(DIR, 'sessions', sid);
     const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = await baileys();
     const { state, saveCreds } = pool ? await pgAuthState(sid) : await useMultiFileAuthState(dir);
