@@ -114,8 +114,10 @@ async function boot(){try{U=await api('/me')}catch{localStorage.removeItem('t');
  +(U.role=='admin'?`<a href="/admin.html">${ic('chart')}لوحة الإدارة</a>`:'')+`</nav><div class="me"><div class="u"><div class="av">${esc((U.name||'?')[0])}</div><div><div class="nm"><span>${esc(U.name)}</span><span class="badge">${U.role=='admin'?'رئيسي':U.isSub?'فرعي':'مستخدم'}</span></div><span class="em">${esc(U.email)}</span></div></div><button class="btn s w" onclick="logout()">${ic('out')} تسجيل الخروج</button></div>`;
  go('dash')}
 const V={};
+const SKEL='<div class="grid g4">'+'<div class="card sk"></div>'.repeat(4)+'</div><div class="card sk tall"></div>';
 async function go(v){clearInterval(poll);side.classList.remove('open');document.querySelectorAll('#side a[data-v]').forEach(a=>a.classList.toggle('on',a.dataset.v==v));ttl.textContent=LBL[v]||'';
- try{U=await api('/me');await V[v]()}catch(e){if(e.status==401)logout();else toast(e.message,false)}}
+ if(!main.innerHTML.trim()||main.dataset.v!=v)main.innerHTML=SKEL;main.dataset.v=v;
+ try{U=await api('/me');await V[v]()}catch(e){if(e.status==401)logout();else{toast(e.message,false);main.innerHTML=`<div class="card" style="text-align:center"><p>⚠️ ${esc(e.message)}</p><button class="btn" onclick="go('${v}')">إعادة المحاولة</button></div>`}}}
 const banner=()=>{const s=U.sub;if(s.type=='expired'||s.type=='banned')return`<div class="ban x"><span>⛔ ${s.reason}</span><button class="btn s" onclick="go('sub')">تفعيل اشتراك</button></div>`;
  if(s.type=='trial')return`<div class="ban"><span>🎁 فترة تجريبية: متبقي ${s.left} يوم و ${s.limit-s.used} رسالة</span><button class="btn s" onclick="go('sub')">ترقية الآن</button></div>`;
  if(s.type=='paid'&&s.left<=3)return`<div class="ban"><span>⏳ ينتهي اشتراكك خلال ${s.left} أيام</span><button class="btn s" onclick="go('sub')">تجديد</button></div>`;return''};

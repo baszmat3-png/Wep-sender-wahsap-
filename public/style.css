@@ -129,3 +129,5 @@ body.dark .auth .back{background:var(--c)}
 .aerr{font-size:14px;margin:10px 0 0;text-align:center;min-height:0}
 .or{display:flex;align-items:center;gap:12px;color:var(--m);margin:16px 0}.or:before,.or:after{content:'';flex:1;height:1px;background:var(--b)}
 .chk{display:inline-flex;gap:6px;align-items:center;background:var(--bg);border-radius:10px;padding:6px 10px;font-size:13px;font-weight:600;margin:0}.chk input{width:auto;margin:0}
+
+.sk{min-height:84px;background:linear-gradient(90deg,var(--bg) 25%,var(--b) 50%,var(--bg) 75%);background-size:200% 100%;animation:sk 1.2s infinite linear;border-color:transparent}.sk.tall{min-height:260px}@keyframes sk{to{background-position:-200% 0}}

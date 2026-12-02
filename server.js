@@ -24,9 +24,13 @@ let pool = null;
 if (PG_URL) { const { Pool } = require('pg'); pool = new Pool({ connectionString: PG_URL, ssl: /localhost|127\.0\.0\.1/.test(PG_URL) ? false : { rejectUnauthorized: false }, max: 5 }); pool.on('error', e => console.error('pg:', e.message)); }
 const INSTANCE = require('crypto').randomBytes(8).toString('hex'); let retired = false, ownerSet = false;   // أثناء النشر: النسخة الأحدث تملك القاعدة، والقديمة تتوقف عن الكتابة
 const pgLoad = async () => { if (!pool) return; await pool.query('CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v jsonb NOT NULL, at timestamptz DEFAULT now())');
-  await pool.query("INSERT INTO kv(k,v,at) VALUES('owner',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [JSON.stringify({ id: INSTANCE })]); ownerSet = true; const r = await pool.query("SELECT v FROM kv WHERE k='db'"); if (r.rows[0]) db = { ...db, ...r.rows[0].v }; else if (db.users.length) await pgSave(); };
-let pgBusy = Promise.resolve(); const pgSave = (j) => pgBusy = pgBusy.then(() => (retired ? Promise.resolve() : pool.query("INSERT INTO kv(k,v,at) SELECT 'db',$1::jsonb,now() WHERE COALESCE((SELECT v->>'id' FROM kv WHERE k='owner'),$2)=$2 ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j || JSON.stringify(db), INSTANCE]))).catch(e => console.error('pg save failed:', e.message));
-let t, lastJ = ''; const flush = () => { clearTimeout(t); let j; try { j = JSON.stringify(db); } catch (e) { console.error('stringify failed:', e.message); return; } if (j === lastJ) return; lastJ = j;
+  await pool.query("INSERT INTO kv(k,v,at) VALUES('owner',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [JSON.stringify({ id: INSTANCE })]); ownerSet = true; const r = await pool.query("SELECT v FROM kv WHERE k='db'"); if (r.rows[0]) db = { ...db, ...r.rows[0].v }; else if (db.users.length) await pgSave();
+  await pool.query('CREATE TABLE IF NOT EXISTS wa_logs (id text PRIMARY KEY, uid text, at timestamptz NOT NULL, d jsonb NOT NULL)'); await pool.query('CREATE INDEX IF NOT EXISTS wa_logs_uid_at_idx ON wa_logs (uid, at DESC)');
+  if (db.logs.length) for (let i = 0; i < db.logs.length; i += 500) { const ch = db.logs.slice(i, i + 500); await pool.query('INSERT INTO wa_logs(id,uid,at,d) SELECT x->>\'id\', x->>\'uid\', (x->>\'at\')::timestamptz, x FROM jsonb_array_elements($1::jsonb) x ON CONFLICT (id) DO NOTHING', [JSON.stringify(ch)]); }   // ترحيل السجلات القديمة مرة واحدة
+  db.logs = (await pool.query("SELECT d FROM (SELECT d, at FROM wa_logs WHERE at > now() - ($1 || ' days')::interval ORDER BY at DESC LIMIT 20000) q ORDER BY at ASC", [String(LOG_DAYS)])).rows.map(r => r.d); lastJ = ''; };
+let pgBusy = Promise.resolve(); const pgSave = (j) => pgBusy = pgBusy.then(() => (retired ? Promise.resolve() : pool.query("INSERT INTO kv(k,v,at) SELECT 'db',$1::jsonb,now() WHERE COALESCE((SELECT v->>'id' FROM kv WHERE k='owner'),$2)=$2 ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j || slim(), INSTANCE]))).catch(e => console.error('pg save failed:', e.message));
+let t, lastJ = ''; const slim = () => { if (!pool) return JSON.stringify(db); const { logs, ...rest } = db; return JSON.stringify(rest); };   // مع Postgres: السجلات في جدول مستقل لا داخل المستند الكبير
+const flush = () => { clearTimeout(t); let j; try { j = slim(); } catch (e) { console.error('stringify failed:', e.message); return; } if (j === lastJ) return; lastJ = j;
   try { const tmp = DB_FILE + '.tmp'; fs.writeFileSync(tmp, j); fs.renameSync(tmp, DB_FILE); } catch (e) { console.error('save failed:', e.message); } if (pool) return pgSave(j); };
 /* حفظ جلسات واتساب (QR) داخل PostgreSQL ليبقى الربط بعد كل نشر */
 async function pgAuthState(sid) {
@@ -227,6 +231,7 @@ const jidOf = n => norm(n) + '@s.whatsapp.net';
 function logSend(o, by, rec, to, text, type, ok, err) {
   const log = { id: id(), uid: o.id, by: by.id, sid: rec.id, sname: rec.name, to: norm(to), text, type, at: new Date().toISOString(), ok, err };
   db.logs.push(log); if (db.logs.length > 20000) db.logs.shift();
+  if (pool && !retired) pool.query('INSERT INTO wa_logs(id,uid,at,d) VALUES($1,$2,$3,$4::jsonb) ON CONFLICT (id) DO NOTHING', [log.id, log.uid, log.at, JSON.stringify(log)]).catch(e => console.error('log save:', e.message));
   if (ok) { const dcc = dc[o.id]; if (dcc && dcc.d === todayStr()) dcc.n++; rec.sent = (rec.sent || 0) + 1; rec.lastAt = log.at; if (subInfo(o).type === 'trial') o.trialSent = (o.trialSent || 0) + 1; } else rec.failed = (rec.failed || 0) + 1;
   save(); return log;
 }
@@ -290,7 +295,7 @@ async function runCampaign(c) {
   finally { running.delete(c.id); }
 }
 setInterval(() => { for (const c of db.campaigns) if (c.status === 'scheduled' && new Date(c.scheduledAt) <= Date.now()) { c.status = 'running'; save(); runCampaign(c); } }, 15000);
-setInterval(() => { const lim = Date.now() - LOG_DAYS * DAY; const n = db.logs.length; db.logs = db.logs.filter(l => new Date(l.at).getTime() > lim); if (db.logs.length !== n) save(); }, 36e5);
+setInterval(() => { const lim = Date.now() - LOG_DAYS * DAY; const n = db.logs.length; db.logs = db.logs.filter(l => new Date(l.at).getTime() > lim); if (pool && !retired) pool.query('DELETE FROM wa_logs WHERE at < $1', [new Date(lim).toISOString()]).catch(() => {}); if (db.logs.length !== n) save(); }, 36e5);
 
 /* ---------- Express ---------- */
 const app = express();
@@ -299,7 +304,7 @@ app.use((req, res, next) => { res.set('Access-Control-Expose-Headers', 'X-Token'
 app.use(express.json({ limit: '30mb' }));
 app.get('/healthz', (req, res) => { res.set({ 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.json({ ok: true, users: db.users.length, sessions: db.sessions.length, connected: db.sessions.filter(x => wa[x.id]?.status === 'connected').length, store: pool ? 'postgres' : (DIR !== __dirname ? 'disk' : 'ephemeral'), up: Math.round(process.uptime()) }); });
 app.get(['/admin', '/admin/', '/panel', '/dashboard'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), { etag: true, setHeaders: (res, p) => res.setHeader('Cache-Control', /\.html$/.test(p) ? 'no-cache' : 'public, max-age=3600, stale-while-revalidate=86400') }));
 const wrap = f => (req, res) => Promise.resolve(f(req, res)).catch(e => res.status(400).json({ error: e.message }));
 
 const auth = (req, res, next) => {
@@ -503,7 +508,7 @@ app.post('/api/campaigns', auth, need('campaigns'), wrap(async (req, res) => {
     idx: 0, sent: 0, failed: 0, status: sched && sched > Date.now() ? 'scheduled' : 'running', scheduledAt: sched ? sched.toISOString() : null, at: new Date().toISOString() };
   db.campaigns.push(c); save(); if (c.status === 'running') runCampaign(c); res.json(campView(c));
 }));
-app.get('/api/campaigns', auth, (req, res) => res.json(db.campaigns.filter(c => c.uid === req.owner.id).map(campView).reverse()));
+app.get('/api/campaigns', auth, (req, res) => { const n = Math.min(200, Math.max(1, +req.query.limit || 100)); res.json(db.campaigns.filter(c => c.uid === req.owner.id).slice(-n).map(campView).reverse()); });
 const myCamp = req => { const c = db.campaigns.find(c => c.id === req.params.id && c.uid === req.owner.id); if (!c) throw new Error('الحملة غير موجودة'); return c; };
 app.post('/api/campaigns/:id/pause', auth, wrap(async (req, res) => { const c = myCamp(req); if (c.status === 'running' || c.status === 'scheduled') c.status = 'paused'; save(); res.json(campView(c)); }));
 app.post('/api/campaigns/:id/resume', auth, wrap(async (req, res) => { const c = myCamp(req); if (c.status === 'paused') { c.status = 'running'; c.err = ''; save(); runCampaign(c); } res.json(campView(c)); }));
@@ -657,7 +662,7 @@ app.post('/api/subs/:id/toggle', auth, mainOnly, wrap(async (req, res) => { cons
 app.delete('/api/subs/:id', auth, mainOnly, wrap(async (req, res) => { const u = mySub(req); db.users = db.users.filter(x => x !== u); save(); res.json({ ok: true }); }));
 
 /* ---------- الباقات والمحفظة ---------- */
-app.get('/api/plans', (req, res) => res.json({ plans: db.plans.map(planOf), support: SUPPORT_WA, trial: { days: TRIAL_DAYS, msgs: TRIAL_MSGS } }));
+app.get('/api/plans', (req, res) => res.set('Cache-Control', 'public, max-age=60').json({ plans: db.plans.map(planOf), support: SUPPORT_WA, trial: { days: TRIAL_DAYS, msgs: TRIAL_MSGS } }));
 app.post('/api/request', auth, mainOnly, (req, res) => { db.requests.push({ id: id(), uid: req.user.id, name: req.user.name, email: req.user.email, planId: req.body.planId, note: (req.body.note || '').slice(0, 300), status: 'pending', at: new Date().toISOString() }); save(); res.json({ ok: true }); });
 const priceNum = p => parseFloat(String(p.price).replace(/[^\d.]/g, '')) || 0;   // الأسعار بالدينار العراقي
 app.get('/api/wallet', auth, mainOnly, (req, res) => res.json({ balance: Math.round(req.user.wallet || 0), txns: db.txns.filter(x => x.uid === req.user.id).slice(-50).reverse(), pending: db.requests.filter(r => r.uid === req.user.id && r.status === 'pending' && String(r.planId).startsWith('wallet:')).length }));
@@ -751,7 +756,7 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'المسار غير
 app.use((err, req, res, next) => { console.error(err); res.status(err.status || 500).json({ error: err.status === 400 ? 'بيانات غير صالحة' : 'خطأ في الخادم: ' + err.message }); });
 
 /* نسخة احتياطية دورية داخل PostgreSQL كل 6 ساعات (آخر نسختين) */
-if (pool) setInterval(async () => { if (retired) return; try { const j = JSON.stringify(db); await pool.query("INSERT INTO kv(k,v,at) SELECT 'db_bak2', v, at FROM kv WHERE k='db_bak1' ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=EXCLUDED.at"); await pool.query("INSERT INTO kv(k,v,at) VALUES('db_bak1',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j]); } catch (e) { console.error('backup:', e.message); } }, 6 * 3600e3).unref?.();
+if (pool) setInterval(async () => { if (retired) return; try { const j = slim(); await pool.query("INSERT INTO kv(k,v,at) SELECT 'db_bak2', v, at FROM kv WHERE k='db_bak1' ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=EXCLUDED.at"); await pool.query("INSERT INTO kv(k,v,at) VALUES('db_bak1',$1::jsonb,now()) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, at=now()", [j]); } catch (e) { console.error('backup:', e.message); } }, 6 * 3600e3).unref?.();
 
 /* ---------- منع الخمول على Render: الخادم ينبّه نفسه كل 10 دقائق ---------- */
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '';
