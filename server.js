@@ -760,8 +760,8 @@ if (pool) setInterval(async () => { if (retired) return; try { const j = slim();
 
 /* ---------- منع الخمول على Render: الخادم ينبّه نفسه كل 10 دقائق ---------- */
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '';
-// فقط من 12 ظهراً إلى 10 مساءً بتوقيت بغداد (يمكن تغييرها بـ AWAKE_FROM و AWAKE_TO)، ليبقى الاستهلاك ضمن 750 ساعة مجانية
-if (SELF_URL) setInterval(() => { const h = (new Date().getUTCHours() + 3) % 24; if (h < (+process.env.AWAKE_FROM || 12) || h >= (+process.env.AWAKE_TO || 22)) return; fetch(SELF_URL.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(15000) }).catch(() => {}); }, 10 * 60e3).unref?.();
+// فقط من 5 عصراً إلى 10 مساءً بتوقيت بغداد (يمكن تغييرها بـ AWAKE_FROM و AWAKE_TO)، ليبقى الاستهلاك ضمن 750 ساعة مجانية
+if (SELF_URL) setInterval(() => { const h = (new Date().getUTCHours() + 3) % 24; if (h < (+process.env.AWAKE_FROM || 17) || h >= (+process.env.AWAKE_TO || 22)) return; fetch(SELF_URL.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(15000) }).catch(() => {}); }, 10 * 60e3).unref?.();
 
 /* ---------- الإقلاع ---------- */
 (async () => {
